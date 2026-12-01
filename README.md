@@ -47,6 +47,12 @@ The host authenticates the inbound event, resolves sender relationships independ
 - **`postgres`:** PostgreSQL `tsvector` and `pgvector` search, with reciprocal rank fusion and verified raw-byte readback.
 - **`service`:** Optional retrieval service with local ONNX inference or remote providers, background dense indexing, cross-encoder reranking, and a [retrieval evaluation CLI](crates/agent-memory/examples/memory-eval.rs). Local inference requires model and runtime files; remote providers require their own configuration.
 
+### Learned notes and session pins
+
+The `notes` module builds `memory/MEMORY.md` from Markdown topic files. The index and its prompt wrapper together use at most 64 KiB and 2,000 lines by default. When an index fills up, it keeps whole links, newest first, and tells the reader exactly how many topics were left out. `list_memory_topics` still returns all topics.
+
+Hosts that know the model's context window can derive an `IndexBudget::for_context_tokens` or set explicit limits with `IndexBudget::new`. Pass the same budget to the `*_with_budget` index rebuild, note update/delete, and session pin functions so the omission notice survives into the prompt. Changing budgets affects newly created pins; existing pins are immutable.
+
 ### Workspace, Skills, and Code Mode
 
 `WorkspaceBackend` routes file and command operations through a local, Docker, remote sandbox, or caller-provided adapter. The crate also provides web utilities with an SSRF guard and `SKILL.md` discovery. Code Mode offers NDJSON stdio and loopback HTTP JSON-RPC dispatch. The host chooses which namespaces to mount via `ToolRegistry`; unmounted namespaces and unknown methods fail closed. Configure tools and isolation for the trust level of the input, and run untrusted JavaScript in an OS/container sandbox rather than treating a JavaScript VM as the security boundary.

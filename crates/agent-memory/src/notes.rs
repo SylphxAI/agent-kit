@@ -1,11 +1,12 @@
 //! Thin `MEMORY.md` topic index helpers and bounded session snapshot pinning.
 //!
-//! Keeps a small human-readable `MEMORY.md` index alongside raw-history
-//! retrieval, strictly bounded to [`MAX_BYTES`] and [`MAX_LINES`] without
+//! Keeps a human-readable `MEMORY.md` index alongside raw-history retrieval.
+//! An [`IndexBudget`] bounds both the index and its prompt wrapper without
 //! rewriting or replacing immutable raw history.
 
 use serde::{Deserialize, Serialize};
 use std::{
+    fmt::Write as _,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -13,13 +14,78 @@ use std::{
 
 use crate::raw::sha256_hex;
 
-/// Maximum UTF-8 byte length of a bounded pinned memory section.
-pub const MAX_BYTES: usize = 4096;
-/// Maximum line count of a bounded pinned memory section.
-pub const MAX_LINES: usize = 150;
+/// Default UTF-8 byte budget, including the prompt wrapper.
+pub const DEFAULT_MAX_BYTES: usize = 64 * 1024;
+/// Default line budget, including the prompt wrapper.
+pub const DEFAULT_MAX_LINES: usize = 2_000;
 
+const MAX_INDEX_BYTES: usize = 512 * 1024;
+const MAX_INDEX_LINES: usize = 10_000;
+const MAX_DESCRIPTION_CHARS: usize = 512;
+const SECTION_HEADER: &str = "<learned_memory>\n# Learned memory (session snapshot)\n";
+const SECTION_FOOTER: &str = "</learned_memory>\n";
+const SECTION_BYTES: usize = SECTION_HEADER.len() + SECTION_FOOTER.len();
+const SECTION_LINES: usize = 3;
 const MARKER: &str = "[Memory truncated; consult the configured source for full text.]\n";
-const FOOTER: &str = "</learned_memory>\n";
+const OMITTED_SUFFIX: &str = " more memory topics not shown — list or search memory to view all)\n";
+const MIN_INDEX_BYTES: usize =
+    SECTION_BYTES + "(+".len() + usize::MAX.ilog10() as usize + 1 + OMITTED_SUFFIX.len();
+
+/// Byte and line limits shared by a generated index and its pinned prompt section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexBudget {
+    max_bytes: usize,
+    max_lines: usize,
+}
+
+impl Default for IndexBudget {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_BYTES,
+            max_lines: DEFAULT_MAX_LINES,
+        }
+    }
+}
+
+impl IndexBudget {
+    /// Set explicit limits. Budgets must hold the prompt wrapper and an omission
+    /// notice, and cannot exceed 512 KiB or 10,000 lines.
+    pub fn new(max_bytes: usize, max_lines: usize) -> io::Result<Self> {
+        if !(MIN_INDEX_BYTES..=MAX_INDEX_BYTES).contains(&max_bytes)
+            || !(SECTION_LINES + 1..=MAX_INDEX_LINES).contains(&max_lines)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "index budget must be {MIN_INDEX_BYTES}..={MAX_INDEX_BYTES} bytes and {}..={MAX_INDEX_LINES} lines",
+                    SECTION_LINES + 1
+                ),
+            ));
+        }
+        Ok(Self {
+            max_bytes,
+            max_lines,
+        })
+    }
+
+    /// Estimate 1.56% of the context window at four bytes per token, with one
+    /// line per 512 context tokens. Both limits are clamped between the default
+    /// and the hard ceiling. These are size limits, not tokenizer guarantees.
+    pub fn for_context_tokens(context_window_tokens: usize) -> Self {
+        Self {
+            max_bytes: (context_window_tokens / 16).clamp(DEFAULT_MAX_BYTES, MAX_INDEX_BYTES),
+            max_lines: (context_window_tokens / 512).clamp(DEFAULT_MAX_LINES, MAX_INDEX_LINES),
+        }
+    }
+
+    pub fn max_bytes(self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn max_lines(self) -> usize {
+        self.max_lines
+    }
+}
 
 /// Immutable session snapshot of a bounded memory section.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,53 +132,39 @@ pub fn sanitize_memory_delimiters(input: &str) -> String {
     out
 }
 
-/// Render a bounded `<learned_memory>` section strictly within [`MAX_BYTES`]
-/// and [`MAX_LINES`], appending a visible truncation marker if shortened.
+/// Render a `<learned_memory>` section with the default budget.
 pub fn bounded_section(input: &str) -> String {
-    const HEADER: &str = "<learned_memory>\n# Learned memory (session snapshot)\n";
-    let base = HEADER.len() + FOOTER.len();
-    let base_lines = HEADER.lines().count() + FOOTER.lines().count();
-    let sanitized = sanitize_memory_delimiters(input);
-    let normalized = if sanitized.is_empty() || sanitized.ends_with('\n') {
-        sanitized
-    } else {
-        format!("{sanitized}\n")
-    };
-    if base + normalized.len() <= MAX_BYTES && base_lines + normalized.lines().count() <= MAX_LINES
-    {
-        return format!("{HEADER}{normalized}{FOOTER}");
+    bounded_section_with_budget(input, IndexBudget::default())
+}
+
+/// Wrap arbitrary memory text, marking truncation if it exceeds the budget.
+/// A generated index already accounts for the wrapper; pass the same budget
+/// used to rebuild it to preserve all its links and its exact omission count.
+pub fn bounded_section_with_budget(input: &str, budget: IndexBudget) -> String {
+    let mut body = sanitize_memory_delimiters(input);
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
     }
-    let available = MAX_BYTES - base - MARKER.len();
-    let lines = MAX_LINES - base_lines - 1;
-    let mut end = normalized.len().min(available);
-    while !normalized.is_char_boundary(end) {
-        end -= 1;
+    let body_bytes = budget.max_bytes - SECTION_BYTES;
+    let body_lines = budget.max_lines - SECTION_LINES;
+    if body.len() <= body_bytes && body.lines().count() <= body_lines {
+        return format!("{SECTION_HEADER}{body}{SECTION_FOOTER}");
     }
-    let mut count = 0;
-    for (i, b) in normalized.bytes().enumerate().take(end) {
-        if b == b'\n' {
-            count += 1;
-            if count == lines {
-                end = i + 1;
-                break;
-            }
-        }
+
+    // Reserve a line for the generic marker and a byte for a possible newline.
+    let available = body_bytes - MARKER.len() - 1;
+    let mut prefix = &body[..body.floor_char_boundary(available.min(body.len()))];
+    if body_lines == 1 {
+        prefix = "";
+    } else if let Some((i, _)) = prefix.match_indices('\n').nth(body_lines - 2) {
+        prefix = &prefix[..=i];
     }
-    if end > 0 && !normalized[..end].ends_with('\n') {
-        while end + 1 > available {
-            end -= 1;
-            while !normalized.is_char_boundary(end) {
-                end -= 1;
-            }
-        }
-    }
-    let body = &normalized[..end];
-    let separator = if body.is_empty() || body.ends_with('\n') {
+    let separator = if prefix.is_empty() || prefix.ends_with('\n') {
         ""
     } else {
         "\n"
     };
-    format!("{HEADER}{body}{separator}{MARKER}{FOOTER}")
+    format!("{SECTION_HEADER}{prefix}{separator}{MARKER}{SECTION_FOOTER}")
 }
 
 /// Write `bytes` atomically to `path` via a unique sibling temporary file and `sync_all`.
@@ -142,7 +194,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Read an existing session memory pin and validate its SHA-256 and size bounds.
+/// Read an existing pin and validate its SHA-256 and the global size ceilings.
+/// Changes to the host's budget affect new pins only.
 pub fn read_pin(agent_root: &Path, session_id: &str) -> io::Result<MemoryPin> {
     let path = agent_root
         .join("sessions")
@@ -152,8 +205,8 @@ pub fn read_pin(agent_root: &Path, session_id: &str) -> io::Result<MemoryPin> {
     let pin: MemoryPin = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if pin.session_id != session_id
         || pin.sha256 != sha256_hex(pin.section.as_bytes())
-        || pin.section.len() > MAX_BYTES
-        || pin.section.lines().count() > MAX_LINES
+        || pin.section.len() > MAX_INDEX_BYTES
+        || pin.section.lines().count() > MAX_INDEX_LINES
     {
         return Err(io::Error::other("invalid persisted memory pin"));
     }
@@ -162,15 +215,39 @@ pub fn read_pin(agent_root: &Path, session_id: &str) -> io::Result<MemoryPin> {
 
 /// Snapshot `<agent_root>/memory/MEMORY.md` once for `session_id`.
 pub fn pin_session(agent_root: &Path, session_id: &str) -> io::Result<MemoryPin> {
-    pin_session_from_source(agent_root, session_id, Some(Path::new("memory/MEMORY.md")))
+    pin_session_with_budget(agent_root, session_id, IndexBudget::default())
 }
 
-/// Snapshot a caller-selected file (relative to `agent_root`), or an empty section
-/// when `source` is `None`. Existing session pins are read back unchanged.
+/// Snapshot the generated index with the budget used to rebuild it.
+pub fn pin_session_with_budget(
+    agent_root: &Path,
+    session_id: &str,
+    budget: IndexBudget,
+) -> io::Result<MemoryPin> {
+    pin_session_from_source_with_budget(
+        agent_root,
+        session_id,
+        Some(Path::new("memory/MEMORY.md")),
+        budget,
+    )
+}
+
+/// Snapshot a caller-selected file (relative to `agent_root`) with the default budget.
 pub fn pin_session_from_source(
     agent_root: &Path,
     session_id: &str,
     source: Option<&Path>,
+) -> io::Result<MemoryPin> {
+    pin_session_from_source_with_budget(agent_root, session_id, source, IndexBudget::default())
+}
+
+/// Snapshot a caller-selected file, or an empty section when `source` is `None`.
+/// Existing session pins are read back unchanged.
+pub fn pin_session_from_source_with_budget(
+    agent_root: &Path,
+    session_id: &str,
+    source: Option<&Path>,
+    budget: IndexBudget,
 ) -> io::Result<MemoryPin> {
     if session_id.trim().is_empty() {
         return Err(io::Error::other("empty session identity"));
@@ -188,10 +265,11 @@ pub fn pin_session_from_source(
         None => String::new(),
         Some(Ok(file)) => {
             let mut bytes = Vec::new();
-            file.take((MAX_BYTES + 4) as u64).read_to_end(&mut bytes)?;
+            let read_limit = budget.max_bytes + 4;
+            file.take(read_limit as u64).read_to_end(&mut bytes)?;
             match std::str::from_utf8(&bytes) {
                 Ok(text) => text.to_owned(),
-                Err(error) if error.error_len().is_none() && bytes.len() == MAX_BYTES + 4 => {
+                Err(error) if error.error_len().is_none() && bytes.len() == read_limit => {
                     std::str::from_utf8(&bytes[..error.valid_up_to()])
                         .unwrap()
                         .to_owned()
@@ -202,7 +280,7 @@ pub fn pin_session_from_source(
         Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Some(Err(e)) => return Err(e),
     };
-    let section = bounded_section(&input);
+    let section = bounded_section_with_budget(&input, budget);
     let pin = MemoryPin {
         session_id: session_id.into(),
         sha256: sha256_hex(section.as_bytes()),
@@ -252,52 +330,28 @@ pub fn sanitize_topic_slug(raw: &str) -> io::Result<String> {
     Ok(slug)
 }
 
-fn truncate_utf8_chars(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
-}
-
-fn truncate_summary_clean(input: &str, max_bytes: usize) -> String {
-    let trimmed = input.trim();
-    if trimmed.len() <= max_bytes {
-        return trimmed.to_string();
-    }
-    if max_bytes <= 3 {
-        return truncate_utf8_chars(trimmed, max_bytes).to_string();
-    }
-    let limit = max_bytes - 3;
-    let slice = truncate_utf8_chars(trimmed, limit);
-    let min_snap = (limit * 2) / 3;
-    let snapped = slice
-        .char_indices()
-        .rev()
-        .find(|(idx, ch)| {
-            *idx >= min_snap
-                && matches!(
-                    *ch,
-                    ' ' | ',' | ';' | ':' | '.' | '—' | '–' | '。' | '，' | '；' | '、' | '：'
-                )
-        })
-        .map(|(idx, _)| slice[..idx].trim_end_matches([' ', ',', ';', ':', '-', '—', '–']))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| slice.trim_end());
-    format!("{snapped}...")
-}
-
-fn clean_single_line_description(raw: &str) -> String {
+fn clean_single_line(raw: &str) -> String {
     let sanitized = sanitize_memory_delimiters(raw);
     let cleaned: String = sanitized
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_utf8_chars(&one_line, 160).to_string()
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_single_line_description(raw: &str) -> String {
+    let line = clean_single_line(raw);
+    let Some((end, _)) = line.char_indices().nth(MAX_DESCRIPTION_CHARS) else {
+        return line;
+    };
+    // Leave room for an ellipsis, preferring a nearby word boundary when possible.
+    let (ellipsis_at, _) = line[..end].char_indices().next_back().unwrap();
+    let prefix = &line[..ellipsis_at];
+    let clipped = prefix
+        .rfind(' ')
+        .filter(|&i| i >= prefix.len() * 2 / 3)
+        .map_or(prefix, |i| &prefix[..i]);
+    format!("{}…", clipped.trim_end())
 }
 
 /// Parse YAML frontmatter fields (`name`, `description`, `created_at_ms`, `updated_at_ms`)
@@ -442,126 +496,120 @@ fn ensure_private_memory_dir(agent_root: &Path) -> io::Result<PathBuf> {
     Ok(mem_dir)
 }
 
-/// Rebuild `<agent_root>/memory/MEMORY.md` so all topic `.md` files are indexed
-/// while keeping `bounded_section(&memory_md)` strictly within [`MAX_BYTES`]
-/// and [`MAX_LINES`].
+fn topic_line(topic: &MemoryTopicEntry) -> String {
+    let mut line = String::from("- [");
+    for ch in clean_single_line(&topic.slug).chars() {
+        if matches!(ch, '[' | ']' | '\\') {
+            line.push('\\');
+        }
+        line.push(ch);
+    }
+    line.push_str("](");
+    for byte in topic.filename.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            line.push(char::from(byte));
+        } else {
+            write!(line, "%{byte:02X}").unwrap();
+        }
+    }
+    let description = if topic.description.is_empty() {
+        "topic"
+    } else {
+        &topic.description
+    };
+    writeln!(line, ") — {description}").unwrap();
+    line
+}
+
+fn omission_notice(count: usize) -> String {
+    format!("(+{count}{OMITTED_SUFFIX}")
+}
+
+fn render_memory_index(
+    topics: &[MemoryTopicEntry],
+    agent_name: &str,
+    role: Option<&str>,
+    budget: IndexBudget,
+) -> String {
+    let max_bytes = budget.max_bytes - SECTION_BYTES;
+    let max_lines = budget.max_lines - SECTION_LINES;
+    let name = clean_single_line(agent_name);
+    let role_suffix = role
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    let header = format!("# {name}{role_suffix} — Memory Index\n");
+    let empty = "- No topic files recorded yet.\n";
+    let fallback = if topics.is_empty() {
+        empty.to_owned()
+    } else {
+        omission_notice(topics.len())
+    };
+    // Even an oversized title must leave room for navigation.
+    let mut index = if header.len() + fallback.len() <= max_bytes && max_lines > 1 {
+        header
+    } else {
+        String::new()
+    };
+    if topics.is_empty() {
+        index.push_str(empty);
+        return index;
+    }
+    let header_lines = usize::from(!index.is_empty());
+    let mut ends = vec![index.len()];
+    for topic in topics {
+        if header_lines + ends.len() > max_lines {
+            break;
+        }
+        let line = topic_line(topic);
+        if index.len() + line.len() > max_bytes {
+            break;
+        }
+        index.push_str(&line);
+        ends.push(index.len());
+    }
+    if ends.len() - 1 < topics.len() {
+        // Free just enough space for the actual notice. Removing an entry may
+        // increase the digit count, so recalculate each time the prefix shrinks.
+        loop {
+            let notice = omission_notice(topics.len() - (ends.len() - 1));
+            if index.len() + notice.len() <= max_bytes && header_lines + ends.len() <= max_lines {
+                index.push_str(&notice);
+                break;
+            }
+            ends.pop();
+            index.truncate(*ends.last().unwrap());
+        }
+    }
+    index
+}
+
+/// Rebuild `<agent_root>/memory/MEMORY.md` with the default budget.
 pub fn rebuild_memory_index(
     agent_root: &Path,
     agent_name: &str,
     role: Option<&str>,
 ) -> io::Result<String> {
+    rebuild_memory_index_with_budget(agent_root, agent_name, role, IndexBudget::default())
+}
+
+/// Rebuild a bounded index of topic files, newest first (ties by slug).
+/// Omitted topics remain discoverable through [`list_memory_topics`].
+pub fn rebuild_memory_index_with_budget(
+    agent_root: &Path,
+    agent_name: &str,
+    role: Option<&str>,
+    budget: IndexBudget,
+) -> io::Result<String> {
     let mem_dir = ensure_private_memory_dir(agent_root)?;
-    let topics = list_memory_topics(agent_root)?;
-    let role_suffix = role
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|r| format!(" ({r})"))
-        .unwrap_or_default();
-    let header = format!("# {agent_name}{role_suffix} — Memory Index\n");
-
-    let wrapper_overhead = bounded_section("").len() + 64;
-    let max_body_bytes = MAX_BYTES.saturating_sub(wrapper_overhead + header.len());
-    let max_body_lines = MAX_LINES.saturating_sub(header.lines().count() + 6);
-    let n = topics.len();
-    let mut body = String::new();
-
-    let format_full_line = |t: &MemoryTopicEntry, desc_budget: usize| -> String {
-        let prefix = format!("- [{}]({}) — ", t.slug, t.filename);
-        let desc = if !t.description.is_empty() {
-            truncate_summary_clean(&t.description, desc_budget)
-        } else {
-            "topic".to_string()
-        };
-        format!("{prefix}{desc}\n")
-    };
-
-    let format_archival_section = |archival: &[&MemoryTopicEntry]| -> String {
-        if archival.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from("## Archival Topics\n");
-        let mut groups: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for t in archival {
-            let prefix = t
-                .slug
-                .split('-')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("general")
-                .to_string();
-            groups.entry(prefix).or_default().push(t.slug.clone());
-        }
-        let mut singletons = Vec::new();
-        for (group, mut slugs) in groups {
-            slugs.sort();
-            if slugs.len() >= 2 {
-                for chunk in slugs.chunks(5) {
-                    out.push_str(&format!("- **{group}**: {}\n", chunk.join(", ")));
-                }
-            } else {
-                singletons.extend(slugs);
-            }
-        }
-        singletons.sort();
-        for chunk in singletons.chunks(5) {
-            out.push_str(&format!("- **other**: {}\n", chunk.join(", ")));
-        }
-        out
-    };
-
-    if n == 0 {
-        body.push_str("- No topic files recorded yet.\n");
-    } else {
-        let mut all_full = String::new();
-        let per_desc_budget = if n <= 20 { 110 } else { 84 };
-        for t in &topics {
-            all_full.push_str(&format_full_line(t, per_desc_budget));
-        }
-        if all_full.len() <= max_body_bytes && all_full.lines().count() <= max_body_lines {
-            body = all_full;
-        } else {
-            let mut prioritized: Vec<&MemoryTopicEntry> = topics.iter().collect();
-            prioritized.sort_by(|a, b| {
-                b.updated_at_ms
-                    .cmp(&a.updated_at_ms)
-                    .then_with(|| a.slug.cmp(&b.slug))
-            });
-            let max_active = prioritized.len().min(20);
-            let mut chosen = String::new();
-            for k in (0..=max_active).rev() {
-                let (active_slice, archival_slice) = prioritized.split_at(k);
-                let mut candidate = String::new();
-                if !active_slice.is_empty() {
-                    candidate.push_str("## Active Topics\n");
-                    for t in active_slice {
-                        candidate.push_str(&format_full_line(t, 85));
-                    }
-                }
-                candidate.push_str(&format_archival_section(archival_slice));
-                if candidate.len() <= max_body_bytes && candidate.lines().count() <= max_body_lines
-                {
-                    chosen = candidate;
-                    break;
-                }
-            }
-            if chosen.is_empty() {
-                let all_refs: Vec<&MemoryTopicEntry> = topics.iter().collect();
-                for line in format_archival_section(&all_refs).lines() {
-                    let l = format!("{line}\n");
-                    if body.len() + l.len() <= max_body_bytes
-                        && body.lines().count() < max_body_lines
-                    {
-                        body.push_str(&l);
-                    }
-                }
-            } else {
-                body = chosen;
-            }
-        }
-    }
-
-    let full = format!("{header}{body}");
+    let mut topics = list_memory_topics(agent_root)?;
+    topics.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    let full = render_memory_index(&topics, agent_name, role, budget);
     let mem_path = mem_dir.join("MEMORY.md");
     if fs::read(&mem_path).ok().as_deref() != Some(full.as_bytes()) {
         atomic_write(&mem_path, full.as_bytes())?;
@@ -578,6 +626,30 @@ pub fn upsert_memory_topic(
     description: Option<&str>,
     content: &str,
     now_ms: i64,
+) -> io::Result<(PathBuf, MemoryTopicEntry, String)> {
+    upsert_memory_topic_with_budget(
+        agent_root,
+        agent_name,
+        role,
+        topic,
+        description,
+        content,
+        now_ms,
+        IndexBudget::default(),
+    )
+}
+
+/// Create or update a topic and rebuild the index with a caller-provided budget.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_memory_topic_with_budget(
+    agent_root: &Path,
+    agent_name: &str,
+    role: Option<&str>,
+    topic: &str,
+    description: Option<&str>,
+    content: &str,
+    now_ms: i64,
+    budget: IndexBudget,
 ) -> io::Result<(PathBuf, MemoryTopicEntry, String)> {
     let slug = sanitize_topic_slug(topic)?;
     let mem_dir = ensure_private_memory_dir(agent_root)?;
@@ -609,7 +681,7 @@ pub fn upsert_memory_topic(
         "---\nname: {slug}\ndescription: \"{safe_desc}\"\nmetadata:\n  node_type: memory\n  created_at_ms: {created_at_ms}\n  updated_at_ms: {now_ms}\n---\n\n{clean_body}\n"
     );
     atomic_write(&path, formatted.as_bytes())?;
-    let index = rebuild_memory_index(agent_root, agent_name, role)?;
+    let index = rebuild_memory_index_with_budget(agent_root, agent_name, role, budget)?;
     let entry = MemoryTopicEntry {
         slug,
         filename,
@@ -627,6 +699,17 @@ pub fn delete_memory_topic(
     role: Option<&str>,
     topic: &str,
 ) -> io::Result<(bool, String)> {
+    delete_memory_topic_with_budget(agent_root, agent_name, role, topic, IndexBudget::default())
+}
+
+/// Remove a topic and rebuild the index with a caller-provided budget.
+pub fn delete_memory_topic_with_budget(
+    agent_root: &Path,
+    agent_name: &str,
+    role: Option<&str>,
+    topic: &str,
+    budget: IndexBudget,
+) -> io::Result<(bool, String)> {
     let slug = sanitize_topic_slug(topic)?;
     let path = agent_root.join("memory").join(format!("{slug}.md"));
     let existed = if path.is_file() {
@@ -635,13 +718,254 @@ pub fn delete_memory_topic(
     } else {
         false
     };
-    let index = rebuild_memory_index(agent_root, agent_name, role)?;
+    let index = rebuild_memory_index_with_budget(agent_root, agent_name, role, budget)?;
     Ok((existed, index))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_bounded(section: &str, budget: IndexBudget) {
+        assert!(section.len() <= budget.max_bytes());
+        assert!(section.lines().count() <= budget.max_lines());
+    }
+
+    #[test]
+    fn context_budget_scales_between_defaults_and_ceilings() {
+        assert_eq!(IndexBudget::for_context_tokens(0), IndexBudget::default());
+        let small = IndexBudget::for_context_tokens(1_000_000);
+        let middle = IndexBudget::for_context_tokens(3_000_000);
+        let close = IndexBudget::for_context_tokens(3_000_512);
+        let large = IndexBudget::for_context_tokens(10_000_000);
+        assert_eq!(small, IndexBudget::default());
+        assert_eq!((middle.max_bytes(), middle.max_lines()), (187_500, 5_859));
+        assert_eq!(close.max_bytes() - middle.max_bytes(), 32);
+        assert_eq!(close.max_lines() - middle.max_lines(), 1);
+        assert_eq!((large.max_bytes(), large.max_lines()), (512 * 1024, 10_000));
+        assert_eq!(IndexBudget::for_context_tokens(usize::MAX), large);
+        assert!(IndexBudget::new(MIN_INDEX_BYTES - 1, 4).is_err());
+        assert!(IndexBudget::new(MIN_INDEX_BYTES, 3).is_err());
+        assert!(IndexBudget::new(MAX_INDEX_BYTES + 1, 4).is_err());
+        assert!(IndexBudget::new(MAX_INDEX_BYTES, MAX_INDEX_LINES + 1).is_err());
+    }
+
+    fn write_topic_fixtures(root: &Path, batches: usize) -> Vec<String> {
+        let notes = root.join("memory");
+        fs::create_dir(&notes).unwrap();
+        let topics = [
+            (
+                "incident-handoff",
+                "Summarize customer impact, what changed, and how the next person can verify recovery.",
+            ),
+            (
+                "release-checklist",
+                "Verify health endpoints and error rates before closing the release; keep the rollback revision handy.",
+            ),
+            (
+                "support-escalation",
+                "Record the affected workspace and reproduction steps; link the case instead of copying customer details.",
+            ),
+            (
+                "backup-restore",
+                "Restore the last verified snapshot to a disposable environment, then compare row counts before switching traffic.",
+            ),
+            (
+                "query-profiling",
+                "Capture the query plan and compare it with a warmed cache before changing indexes or retrying the benchmark.",
+            ),
+            (
+                "migration-notes",
+                "Backfill historical rows, verify the expected counts, then remove the old read path once rollback is ready.",
+            ),
+        ];
+        let mut slugs = Vec::new();
+        for service in 0..batches {
+            for (name, description) in topics {
+                let slug = format!("service-{service:03}-{name}");
+                fs::write(
+                    notes.join(format!("{slug}.md")),
+                    format!("---\nupdated_at_ms: {}\ndescription: {description}\n---\nDetails for service {service}.\n", service + 1),
+                ).unwrap();
+                slugs.push(slug);
+            }
+        }
+        slugs
+    }
+
+    #[test]
+    fn default_index_links_all_300_topics_and_pins_them_without_an_omission_notice() {
+        let dir = crate::test_tempdir();
+        let root = dir.path();
+        let slugs = write_topic_fixtures(root, 50);
+        let index = rebuild_memory_index(root, "Operator", Some("engineer")).unwrap();
+        assert_eq!(
+            index.lines().filter(|line| line.starts_with("- [")).count(),
+            300
+        );
+        for slug in slugs {
+            assert!(index.contains(&format!("- [{slug}]({slug}.md) — ")));
+        }
+        let pin = pin_session(root, "default-budget").unwrap();
+        assert_bounded(&pin.section, IndexBudget::default());
+        assert_eq!(
+            pin.section,
+            format!("{SECTION_HEADER}{index}{SECTION_FOOTER}")
+        );
+        assert!(!pin.section.contains("not shown"));
+    }
+
+    #[test]
+    fn byte_and_line_overflow_report_the_exact_count_without_cutting_rows() {
+        let dir = crate::test_tempdir();
+        let root = dir.path();
+        write_topic_fixtures(root, 2);
+        let header = "# Operator — Memory Index\n";
+        let newest = "- [service-001-backup-restore](service-001-backup-restore.md) — Restore the last verified snapshot to a disposable environment, then compare row counts before switching traffic.\n";
+        let footer = "(+11 more memory topics not shown — list or search memory to view all)\n";
+        for budget in [
+            IndexBudget::new(
+                SECTION_BYTES + header.len() + newest.len() + footer.len(),
+                100,
+            )
+            .unwrap(),
+            IndexBudget::new(DEFAULT_MAX_BYTES, SECTION_LINES + 3).unwrap(),
+        ] {
+            let index = rebuild_memory_index_with_budget(root, "Operator", None, budget).unwrap();
+            assert_eq!(index, format!("{header}{newest}{footer}"));
+            let section = bounded_section_with_budget(&index, budget);
+            assert_bounded(&section, budget);
+            assert_eq!(section, format!("{SECTION_HEADER}{index}{SECTION_FOOTER}"));
+        }
+        let budget = IndexBudget::new(MIN_INDEX_BYTES, SECTION_LINES + 1).unwrap();
+        let index =
+            rebuild_memory_index_with_budget(root, &"x".repeat(1_000), None, budget).unwrap();
+        assert_eq!(
+            index,
+            "(+12 more memory topics not shown — list or search memory to view all)\n"
+        );
+        assert_bounded(&bounded_section_with_budget(&index, budget), budget);
+        assert_eq!(list_memory_topics(root).unwrap().len(), 12);
+    }
+
+    #[test]
+    fn exact_fit_preserves_every_topic_without_reserving_an_unneeded_footer() {
+        let dir = crate::test_tempdir();
+        let root = dir.path();
+        write_topic_fixtures(root, 1);
+        let full = rebuild_memory_index(root, "Operator", None).unwrap();
+        let exact = IndexBudget::new(
+            SECTION_BYTES + full.len(),
+            SECTION_LINES + full.lines().count(),
+        )
+        .unwrap();
+        assert_eq!(
+            rebuild_memory_index_with_budget(root, "Operator", None, exact).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn context_budget_survives_writes_and_immutable_pin_readback() {
+        let dir = crate::test_tempdir();
+        let root = dir.path();
+        write_topic_fixtures(root, 200);
+        let budget = IndexBudget::for_context_tokens(3_000_000);
+        let (_, _, index) = upsert_memory_topic_with_budget(
+            root,
+            "Operator",
+            None,
+            "Escalation contacts",
+            None,
+            "Review the updated list.",
+            1000,
+            budget,
+        )
+        .unwrap();
+        assert!(index.len() > DEFAULT_MAX_BYTES);
+        assert!(index.contains("not shown — list or search memory"));
+        let pin = pin_session_with_budget(root, "large-pin", budget).unwrap();
+        assert_bounded(&pin.section, budget);
+        assert_eq!(
+            pin.section,
+            format!("{SECTION_HEADER}{index}{SECTION_FOOTER}")
+        );
+        let (deleted, after_delete) =
+            delete_memory_topic_with_budget(root, "Operator", None, "Escalation contacts", budget)
+                .unwrap();
+        assert!(deleted);
+        assert!(after_delete.len() > DEFAULT_MAX_BYTES);
+        assert!(!after_delete.contains("escalation-contacts"));
+        assert_eq!(read_pin(root, "large-pin").unwrap(), pin);
+        assert_eq!(pin_session(root, "large-pin").unwrap(), pin);
+    }
+
+    #[test]
+    fn descriptions_preserve_512_unicode_characters_in_the_index() {
+        let dir = crate::test_tempdir();
+        let description = "詳".repeat(512);
+        let (_, entry, index) = upsert_memory_topic(
+            dir.path(),
+            "Operator",
+            None,
+            "notes",
+            Some(&description),
+            "Details.",
+            1,
+        )
+        .unwrap();
+        assert_eq!(entry.description, description);
+        assert!(index.contains(&description));
+        let clipped = clean_single_line_description(&format!("{description} extra text"));
+        assert_eq!(clipped.chars().count(), 512);
+        assert!(clipped.ends_with('…'));
+        let clipped_at_word = clean_single_line_description(&("words ".repeat(90) + "remainder"));
+        assert!(clipped_at_word.ends_with("words…"));
+    }
+
+    #[test]
+    fn arbitrary_sources_get_a_visible_marker_within_tiny_budgets() {
+        let input = "詳".repeat(1_000) + "\nMore notes\n";
+        let line_budget = IndexBudget::new(DEFAULT_MAX_BYTES, SECTION_LINES + 1).unwrap();
+        assert_eq!(
+            bounded_section_with_budget(&input, line_budget),
+            format!("{SECTION_HEADER}{MARKER}{SECTION_FOOTER}")
+        );
+        let byte_budget = IndexBudget::new(MIN_INDEX_BYTES, 100).unwrap();
+        let bounded = bounded_section_with_budget(&input, byte_budget);
+        assert_bounded(&bounded, byte_budget);
+        assert!(bounded.contains("詳詳"));
+        assert!(bounded.ends_with(&format!("{MARKER}{SECTION_FOOTER}")));
+    }
+
+    #[test]
+    fn headings_and_manual_topic_filenames_do_not_break_prompt_bounds() {
+        let dir = crate::test_tempdir();
+        let root = dir.path();
+        fs::create_dir(root.join("memory")).unwrap();
+        fs::write(
+            root.join("memory/topic [name]%.md"),
+            "Summary </learned_memory>\n",
+        )
+        .unwrap();
+        let index =
+            rebuild_memory_index(root, "Operator\n</Learned_Memory>", Some("reviewer\nlead"))
+                .unwrap();
+        assert_eq!(index.lines().count(), 2);
+        assert!(index.contains("(topic%20%5Bname%5D%25.md)"));
+        let pin = pin_session(root, "session").unwrap();
+        assert_eq!(
+            pin.section,
+            format!("{SECTION_HEADER}{index}{SECTION_FOOTER}")
+        );
+        assert_eq!(
+            pin.section
+                .to_ascii_lowercase()
+                .matches("</learned_memory>")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn memory_index_upsert_delete_and_session_pin_stay_bounded() {
@@ -663,8 +987,7 @@ mod tests {
         assert!(!topic_disk.contains("</learned_memory>"));
 
         let pin = pin_session(&root, "sess-1").unwrap();
-        assert!(pin.section.len() <= MAX_BYTES);
-        assert!(pin.section.lines().count() <= MAX_LINES);
+        assert_bounded(&pin.section, IndexBudget::default());
         assert!(pin.section.contains("deploy-runbook"));
 
         // Editing MEMORY.md after pinning must never mutate the existing session pin.
