@@ -11,6 +11,62 @@ pub struct FilePart<'a> {
     pub bytes: &'a [u8],
 }
 
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn after_token(input: &str) -> Option<&str> {
+    let len = input.bytes().take_while(|&b| is_tchar(b)).count();
+    (len != 0).then(|| &input[len..])
+}
+
+fn after_parameter_value(input: &str) -> Option<&str> {
+    let Some(quoted) = input.strip_prefix('"') else {
+        return after_token(input);
+    };
+    let mut bytes = quoted.bytes().enumerate();
+    while let Some((index, b)) = bytes.next() {
+        match b {
+            b'"' => return Some(&quoted[index + 1..]),
+            b'\\' => {
+                let (_, escaped) = bytes.next()?;
+                if !(b' '..=b'~').contains(&escaped) {
+                    return None;
+                }
+            }
+            b' '..=b'~' => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// RFC 9110 §§5.6.2, 5.6.4, 5.6.6, 8.3.1 syntax for a generated multipart
+/// Content-Type: each semicolon must introduce a parameter. Only ASCII space
+/// is accepted as OWS, and quoted values must be printable ASCII. No control
+/// bytes (including HTAB) or obsolete non-ASCII text reach the header.
+fn is_valid_media_type(value: &str) -> bool {
+    let Some(mut rest) = after_token(value)
+        .and_then(|input| input.strip_prefix('/'))
+        .and_then(after_token)
+    else {
+        return false;
+    };
+    while !rest.is_empty() {
+        let Some(next) = rest
+            .trim_start_matches(' ')
+            .strip_prefix(';')
+            .and_then(|input| after_token(input.trim_start_matches(' ')))
+            .and_then(|input| input.strip_prefix('='))
+            .and_then(after_parameter_value)
+        else {
+            return false;
+        };
+        rest = next;
+    }
+    true
+}
+
 /// Encode form fields and one bounded file. Use a fresh, unpredictable boundary
 /// per request; it must be an unquoted ASCII token.
 pub fn encode_multipart<'a>(
@@ -24,8 +80,7 @@ pub fn encode_multipart<'a>(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || !name(file.field)
-        || file.content_type.is_empty()
-        || !file.content_type.bytes().all(|b| b.is_ascii_graphic())
+        || !is_valid_media_type(file.content_type)
     {
         return Err(DeliveryError::InvalidMessage);
     }
