@@ -1,0 +1,58 @@
+
+=== run 1 ===
+warmed release profile; Instant wall-clock; nearest-rank percentiles; no clock subtraction
+precheck typical: samples=6000 ops/sample=1 p50=0.050 us p99=0.051 us mean=0.050 us ops/s=20179870
+precheck 4096 nodes: samples=6000 ops/sample=1 p50=17.280 us p99=26.670 us mean=17.566 us ops/s=56927
+IFC tracked: samples=6000 ops/sample=8 p50=10.866 us p99=17.595 us mean=11.389 us ops/s=87805
+IFC untracked (no regex): samples=6000 ops/sample=8 p50=7.829 us p99=12.610 us mean=8.123 us ops/s=123114
+IFC mean thread-CPU (38400 evals/engine): tracked=10.869 us plain=7.796 us overhead=1.3941x / +39.41%
+vault verify (3 grants; request URL already parsed): samples=6000 ops/sample=1 p50=286.099 us p99=4308.102 us mean=498.798 us ops/s=2005
+scrub stream (16 KiB, hot matcher, bounded chunks): samples=6000 ops/sample=1 p50=2.150 us p99=4.490 us mean=5.129 us ops/s=194978
+vault verify + scrub: samples=6000 ops/sample=1 p50=288.320 us p99=4311.513 us mean=503.996 us ops/s=1984
+vault wire token bytes=1287
+audit append (memory only): samples=6000 ops/sample=1 p50=0.360 us p99=0.390 us mean=1.033 us ops/s=967726
+audit verify (amortized per entry): samples=150 ops/sample=6500 p50=0.938 us p99=1.167 us mean=0.744 us ops/s=1344573
+VmHWM:	    3932 kB
+Cpus_allowed_list:	2
+command_tree_rusage_maxrss_kib=399432
+
+=== run 2 ===
+warmed release profile; Instant wall-clock; nearest-rank percentiles; no clock subtraction
+precheck typical: samples=6000 ops/sample=1 p50=0.050 us p99=0.051 us mean=0.049 us ops/s=20506581
+precheck 4096 nodes: samples=6000 ops/sample=1 p50=17.280 us p99=25.270 us mean=35.113 us ops/s=28480
+IFC tracked: samples=6000 ops/sample=8 p50=10.758 us p99=512.620 us mean=22.426 us ops/s=44591
+IFC untracked (no regex): samples=6000 ops/sample=8 p50=7.647 us p99=508.934 us mean=15.215 us ops/s=65724
+IFC mean thread-CPU (38400 evals/engine): tracked=10.764 us plain=7.686 us overhead=1.4006x / +40.06%
+vault verify (3 grants; request URL already parsed): samples=6000 ops/sample=1 p50=295.810 us p99=397.009 us mean=303.196 us ops/s=3298
+scrub stream (16 KiB, hot matcher, bounded chunks): samples=6000 ops/sample=1 p50=2.110 us p99=4.000 us mean=2.231 us ops/s=448269
+vault verify + scrub: samples=6000 ops/sample=1 p50=297.979 us p99=400.320 us mean=305.490 us ops/s=3273
+vault wire token bytes=1287
+audit append (memory only): samples=6000 ops/sample=1 p50=0.370 us p99=0.440 us mean=0.381 us ops/s=2622215
+audit verify (amortized per entry): samples=150 ops/sample=6500 p50=0.375 us p99=0.393 us mean=0.377 us ops/s=2654856
+VmHWM:	    4712 kB
+Cpus_allowed_list:	2
+command_tree_rusage_maxrss_kib=38036
+
+=== run 3 ===
+warmed release profile; Instant wall-clock; nearest-rank percentiles; no clock subtraction
+precheck typical: samples=6000 ops/sample=1 p50=0.050 us p99=0.080 us mean=0.051 us ops/s=19750681
+precheck 4096 nodes: samples=6000 ops/sample=1 p50=17.330 us p99=28.570 us mean=17.800 us ops/s=56181
+IFC tracked: samples=6000 ops/sample=8 p50=10.758 us p99=27.481 us mean=11.382 us ops/s=87855
+IFC untracked (no regex): samples=6000 ops/sample=8 p50=7.966 us p99=19.570 us mean=8.360 us ops/s=119614
+IFC mean thread-CPU (38400 evals/engine): tracked=11.077 us plain=8.254 us overhead=1.3420x / +34.20%
+vault verify (3 grants; request URL already parsed): samples=6000 ops/sample=1 p50=313.069 us p99=440.219 us mean=322.847 us ops/s=3097
+scrub stream (16 KiB, hot matcher, bounded chunks): samples=6000 ops/sample=1 p50=2.140 us p99=4.570 us mean=2.326 us ops/s=429927
+vault verify + scrub: samples=6000 ops/sample=1 p50=315.369 us p99=442.649 us mean=325.239 us ops/s=3075
+vault wire token bytes=1287
+audit append (memory only): samples=6000 ops/sample=1 p50=0.400 us p99=0.460 us mean=0.404 us ops/s=2476414
+audit verify (amortized per entry): samples=150 ops/sample=6500 p50=0.377 us p99=0.400 us mean=0.378 us ops/s=2642599
+VmHWM:	    4644 kB
+Cpus_allowed_list:	2
+command_tree_rusage_maxrss_kib=38124
+
+=== debug checks ===
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.17s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+command_tree_rusage_maxrss_kib=632356
