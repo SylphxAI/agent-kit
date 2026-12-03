@@ -4,6 +4,7 @@ members = [
     "crates/agent-channels",
     "crates/agent-ingress",
     "crates/agent-memory",
+    "crates/agent-sync",
     "crates/agent-tools",
     "tests/e2e",
 ]

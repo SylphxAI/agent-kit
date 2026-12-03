@@ -21,6 +21,7 @@ pub mod protocol;
 pub mod registry;
 pub mod runner;
 pub mod sdk;
+pub mod taint;
 
 pub use contract::{CodeLimits, TruncatedOutput, diagnose, truncate_json_output};
 pub use protocol::{
