@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use craton_verify::{PolicySink, TaintWord};
 use serde_json::Value;
 
 pub type NodeId = u32;
@@ -42,34 +43,59 @@ pub struct Label {
     pub integ: Integrity,
 }
 
-// The enforcement bit is independent of origin cardinality. Trace leaves retain
-// the exact source slot; the confidentiality word keeps all 64 reader bits.
-#[derive(Clone, Copy, Default)]
+// Craton has 32 secrecy compartments per word. Two lanes retain all 64
+// host reader bits, without aliasing or truncating the upper compartments.
+// This adapter interprets JSON; Craton owns the label lattice and sink check.
+#[derive(Clone, Copy)]
 struct Tag {
-    readers: u64,
-    untrusted: bool,
+    low: TaintWord,
+    high: TaintWord,
 }
 
 impl From<Label> for Tag {
     fn from(label: Label) -> Self {
+        let readers = label.conf.0;
+        let integrity = if label.integ == Integrity::Trusted {
+            u32::MAX
+        } else {
+            0
+        };
         Self {
-            readers: label.conf.0,
-            untrusted: label.integ != Integrity::Trusted,
+            low: TaintWord::new(readers as u32, integrity),
+            high: TaintWord::new((readers >> 32) as u32, u32::MAX),
         }
     }
 }
 
 impl Tag {
     const PUBLIC: Self = Self {
-        readers: 0,
-        untrusted: false,
+        low: TaintWord::PUBLIC_TRUSTED,
+        high: TaintWord::PUBLIC_TRUSTED,
     };
 
     #[inline]
     fn join(self, other: Self) -> Self {
         Self {
-            readers: self.readers | other.readers,
-            untrusted: self.untrusted | other.untrusted,
+            low: self.low.combine(other.low),
+            high: self.high.combine(other.high),
+        }
+    }
+
+    #[inline]
+    fn visible_to(self, audience: OwnerReaderSet) -> bool {
+        PolicySink::new(audience.0 as u32, 0).allows(self.low)
+            && PolicySink::new((audience.0 >> 32) as u32, 0).allows(self.high)
+    }
+
+    #[inline]
+    fn trusted(self) -> bool {
+        PolicySink::new(u32::MAX, u32::MAX).allows(self.low)
+    }
+
+    fn endorsed(self) -> Self {
+        Self {
+            low: TaintWord::new(self.low.secrecy(), u32::MAX),
+            ..self
         }
     }
 }
@@ -609,10 +635,7 @@ impl<const TRACK: bool, const TRACE: bool> Vm<'_, TRACK, TRACE> {
                 if !rule.schema.accepts(j) || *j != rule.approved {
                     return Err(Error::Endorsement);
                 }
-                let label = Tag {
-                    untrusted: false,
-                    ..a.label
-                };
+                let label = a.label.endorsed();
                 return Ok(self.value(a.val, label, Op::Endorse, pc, &[a.prov]));
             }
             Expr::Emit {
@@ -627,11 +650,11 @@ impl<const TRACK: bool, const TRACE: bool> Vm<'_, TRACK, TRACE> {
                 let clearance = cap.audiences.get(destination).ok_or(Error::Capability)?;
                 let label = dest.label.join(body.label).join(pc.0);
                 if TRACK {
-                    if label.readers & !clearance.0 != 0 {
+                    if !label.visible_to(*clearance) {
                         return Err(Error::Confidentiality);
                     }
-                    if dest.label.join(pc.0).untrusted
-                        || (cap.trusted_payload && body.label.join(pc.0).untrusted)
+                    if !dest.label.join(pc.0).trusted()
+                        || (cap.trusted_payload && !body.label.join(pc.0).trusted())
                     {
                         return Err(Error::Integrity);
                     }

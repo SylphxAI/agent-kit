@@ -52,7 +52,7 @@ fn exact_authority_and_full_reader_mask() {
         );
     }
     let p = policy(false);
-    for i in 29..64 {
+    for i in 0..64 {
         let inputs = [Input {
             value: json!(i),
             label: Label {

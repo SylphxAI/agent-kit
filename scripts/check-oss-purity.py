@@ -43,6 +43,7 @@ GITHUB_PATHS = (
     "/microsoft/onnxruntime/releases/download/",
     "/rust-lang/crates.io-index",
     "/sylphxai/agent-kit",
+    "/sylphxai/craton",
 )
 LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
 URL = re.compile(
