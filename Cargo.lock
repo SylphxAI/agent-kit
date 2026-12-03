@@ -432,12 +432,12 @@ dependencies = [
 [[package]]
 name = "craton-core"
 version = "0.1.0"
-source = "git+https://github.com/SylphxAI/craton?rev=5701d81f57ace434688bce820757488a79277aa6#5701d81f57ace434688bce820757488a79277aa6"
+source = "git+https://github.com/SylphxAI/craton?rev=75f782f95502c48fa8e821509cb2bbea7097bd54#75f782f95502c48fa8e821509cb2bbea7097bd54"
 
 [[package]]
 name = "craton-verify"
 version = "0.1.0"
-source = "git+https://github.com/SylphxAI/craton?rev=5701d81f57ace434688bce820757488a79277aa6#5701d81f57ace434688bce820757488a79277aa6"
+source = "git+https://github.com/SylphxAI/craton?rev=75f782f95502c48fa8e821509cb2bbea7097bd54#75f782f95502c48fa8e821509cb2bbea7097bd54"
 dependencies = [
  "craton-core",
 ]
