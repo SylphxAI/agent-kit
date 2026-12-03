@@ -16,7 +16,8 @@ model output into a trusted literal. The interpreter does not protect timing,
 completion, shared-resource, or other side channels. Effect admission is
 all-or-nothing, not a transaction over already dispatched tool calls.
 
-The enforcement path uses inline reader and integrity bitmasks; trusted callers
+The enforcement path composes Craton’s taint words and sink policies. Two lanes
+retain all 64 reader compartments. Trusted callers
 can request a separate process-local causal trace. Trace collection is not
 included in the enforcement CPU gate. This is not a Vault token verifier, scrubber,
 or transport policy, and does not replace host authorization.
@@ -28,8 +29,7 @@ log. For a reproducible CPU/precheck check on Linux, choose an available core:
 CARGO_INCREMENTAL=0 taskset -c 2 cargo test --release --locked -j 1 -p agent-tools --lib release_gates -- --ignored --nocapture
 ~~~
 
-Two optimized runs on the pinned 16-record plan measured −0.28% and +0.04%
-overhead relative to the same evaluator with enforcement disabled. AST precheck
-p99 was 0.081–0.151 µs on that plan and 31.898–32.920 µs on a 4,096-node AST.
-These are local kernel measurements, not end-to-end prompt-injection, Vault
-egress, or model utility measurements.
+The release check measures the 16-record JSON plan and a 4,096-node JSON AST.
+Craton’s closed word AST does not certify lexical bindings, dynamic JSON
+operations, or bounded maps; the Code Mode precheck still checks those. The
+benchmark is not a model utility, Vault egress, or live transport measurement.

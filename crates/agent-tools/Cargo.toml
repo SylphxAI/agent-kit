@@ -17,6 +17,7 @@ path = "src/bin/agent_code_mode.rs"
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+craton-verify = { git = "https://github.com/SylphxAI/craton", rev = "5701d81f57ace434688bce820757488a79277aa6", version = "0.1.0" }
 futures.workspace = true
 globset.workspace = true
 regex.workspace = true
