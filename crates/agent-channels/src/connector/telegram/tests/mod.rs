@@ -1,5 +1,6 @@
 mod bot_api;
 mod formatting;
+mod multipart;
 
 use super::{
     FilePart, bot_api_path, derive_webhook_secret, encode_multipart, verify_webhook_secret,
