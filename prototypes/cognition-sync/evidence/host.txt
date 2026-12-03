@@ -1,0 +1,15 @@
+Thu Dec  3 20:18:33 UTC 2026
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: x86_64-unknown-linux-gnu
+release: 1.100.1
+LLVM version: 23.1.5
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+Linux sandbox 6.18.35 #1 SMP Mon Jun 15 12:55:58 UTC 2026 x86_64 GNU/Linux
+Model name:                              AMD EPYC 9454P 48-Core Processor
+Hypervisor vendor:                       KVM
+400000 100000
+8589934592
+pinned_cpu=2

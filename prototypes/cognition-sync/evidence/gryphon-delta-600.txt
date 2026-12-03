@@ -1,0 +1,26 @@
+startup VmRSS:	    2180 kB
+startup VmHWM:	    2180 kB
+seed=600
+all_views_resident VmRSS:	   69588 kB
+all_views_resident VmHWM:	   69588 kB
+after_idle_eviction VmRSS:	    6572 kB
+after_idle_eviction VmHWM:	   69400 kB
+revocation window=200 tab=2 ns=111250 frames=433 bytes=9067
+revocation window=400 tab=0 ns=4211155 frames=99874 bytes=2086663
+actors=237 rows=100000 tabs=50 windows=800 virtual_window_ms=50 raw=10000 net_zset=7096 raw/net=1.409245 reduction_pct=29.040000; raw_zset=16286 matched_unit_reduction_pct=56.428835
+wire_bytes total=19443336 b0_total=161084655430; KB/sec/tab mean=9.721668 b0_mean=80542.327715; payload_adds_audited=78836 unauthorized_bytes=0 revocation_row_retractions=100202
+tab_kb_sec_x1000_candidate: n=50 p50=8281 p95=17649 p99=60959 max=60959
+tab_kb_sec_x1000_b0: n=50 p50=72385020 p95=168773829 p99=168773829 max=168773829
+frame_bytes_including_rollups: n=625315 p50=21 p95=100 p99=100 max=100
+row_frame_bytes: n=269412 p50=21 p95=100 p99=100 max=100
+burst_bytes_per_tab_including_empty: n=40000 p50=402 p95=1012 p99=1072 max=2086663
+b0_rest_bytes_per_tab: n=40000 p50=3618373 p95=8452090 p99=8456821 max=8457668
+predicate_50_tabs_per_raw_input_ns: n=10000 p50=20 p95=31 p99=60 max=280
+b0_linear_predicate_50_tabs_per_raw_input_ns: n=10000 p50=80 p95=140 p99=200 max=420
+fanout_per_coalesced_key_ns: n=4000 p50=2600 p95=4550 p99=7330 max=24270
+window_coalesce_fanout_rollup_ns: n=800 p50=36010 p95=47830 p99=80510 max=109200
+cold_reconstruction_ns: n=20 p50=3825846 p95=3939455 p99=4007125 max=4007125
+view_bytes=3223312 active_peak_with_send_buffer_bytes=6913872 send_buffer_peak_capacity_bytes=3670016 idle_views=20 idle_views_before_bytes=64466240 idle_views_after_bytes=0
+F4 gates: frame_p95_le_250B=true zero_unauthorized=true revocation_each_le_1ms=false active_le_4MB=false idle_0B=true wire_improves=true net_zset_reduced=true
+final VmRSS:	    2084 kB
+final VmHWM:	   69400 kB

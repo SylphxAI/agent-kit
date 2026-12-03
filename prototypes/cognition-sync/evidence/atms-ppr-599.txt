@@ -1,0 +1,16 @@
+startup VmRSS:	    2228 kB
+startup VmHWM:	    2228 kB
+seed=599
+at-scale VmRSS:	   18400 kB
+at-scale VmHWM:	   18400 kB
+base=30000 derived=2000 worlds=200 edges=100000 edits=500 candidates_returned=9967
+stale_queries candidate=0/500 baseline=405/500; acl_denied_nodes candidate=0 baseline=6742; forbidden_transit_results=0/120
+recall@20 candidate=960/960 baseline=1/960; Z-set +1=6246 -1=42524
+cascade_all_ns: n=500 p50=2870 p95=23210 p99=31930 max=56750
+cascade_derived_change_ns: n=201 p50=20580 p95=26360 p99=50730 max=56750
+ppr_with_actr_ns: n=500 p50=929079 p95=1041619 p99=1334839 max=2044438
+flat_scan_ns: n=500 p50=261409 p95=305399 p99=459109 max=784900
+csr_bytes=720100 world_snapshot_buffer_bytes=12000000
+F1 gates: stale=true ACL=true multi_hop_improves=true ppr_p95_lt_10ms=true csr_lt_50MB=true
+final VmRSS:	   19792 kB
+final VmHWM:	   19792 kB
