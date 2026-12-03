@@ -7,6 +7,7 @@ MIT-licensed Rust libraries for building agent hosts. Parse inbound messages, de
 | [`agent-channels`](crates/agent-channels/src/lib.rs) | Parse Telegram Bot API messages, resolve reply targets, and decide whether terminal text may be delivered. |
 | [`agent-ingress`](crates/agent-ingress/src/lib.rs) | Format host-resolved sender awareness and apply an exact sender or chat blocklist before queueing or wake. |
 | [`agent-memory`](crates/agent-memory/src/lib.rs) | Append raw history and retrieve it with lexical and dense search, returning SHA-256-verifiable citations. |
+| [`agent-sync`](crates/agent-sync/README.md) | Pull permission-scoped row and rollup deltas; reset stale views by generation. |
 | [`agent-tools`](crates/agent-tools/src/lib.rs) | Use workspace and web adapters, discover Skills, and dispatch sandbox-side Code Mode tool calls. |
 
 ## Get started
@@ -25,6 +26,8 @@ The test uses a synthetic Telegram message, an in-memory blocklist, temporary SQ
 4. Discover a local `SKILL.md` and read it through the mounted `workspace` namespace. Apply the speech gate before building the topic-scoped reply payload.
 
 The same test also checks that a blocked sender cannot wake the agent, malformed and unmounted namespaces are rejected, changed raw bytes fail citation verification, and text is suppressed after a tool has already sent the reply.
+
+For labeled data, use the [typed Code Mode runner](crates/agent-tools/TAINT.md). It checks effects before dispatch; it does not add taint tracking to arbitrary JavaScript.
 
 ## Terminology
 

@@ -34,6 +34,7 @@ use crate::{
         },
         registry::ToolDispatcher,
         sdk::SANDBOX_WORKER_JS,
+        taint,
     },
     workspace::WorkspaceBackend,
 };
@@ -91,6 +92,51 @@ impl CodeModeRunner {
 
     pub fn limits(&self) -> CodeLimits {
         self.limits
+    }
+
+    /// Evaluate a typed plan before dispatching any of its effects. Route keys
+    /// bind a host-authorized sink and audience to exactly one mounted tool.
+    /// Responses are for the trusted host only; they do not carry IFC labels.
+    /// Effect admission is atomic; effects already dispatched cannot roll back.
+    pub async fn execute_typed_plan(
+        &self,
+        plan: &taint::Expr,
+        inputs: &[taint::Input],
+        plan_label: taint::Label,
+        policy: &taint::Policy,
+        routes: &taint::Routes,
+    ) -> Result<CodeExecResult, taint::Error> {
+        let validated = taint::evaluate_labeled(plan, inputs, policy, plan_label)?;
+        let cap = self.limits.resolve_tool_calls(None);
+        if validated.intents.len() > cap {
+            return Err(taint::Error::Budget);
+        }
+        let mut calls = Vec::with_capacity(validated.intents.len());
+        for (index, intent) in validated.intents.into_iter().enumerate() {
+            let route = routes
+                .get(&intent.sink)
+                .and_then(|destinations| destinations.get(&intent.destination))
+                .ok_or(taint::Error::Capability)?;
+            let handler = self
+                .dispatcher
+                .registry()
+                .get(&route.namespace)
+                .ok_or(taint::Error::Capability)?;
+            if !handler
+                .methods()
+                .iter()
+                .any(|method| method == &route.method)
+            {
+                return Err(taint::Error::Capability);
+            }
+            calls.push(ToolCallRequest::new(
+                index as u64,
+                &route.namespace,
+                &route.method,
+                intent.payload,
+            ));
+        }
+        Ok(self.execute_batch(calls, None, None, None).await)
     }
 
     /// Pure-Rust concurrent `Promise.all` batch executor.
