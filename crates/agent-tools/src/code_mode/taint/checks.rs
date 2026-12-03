@@ -140,6 +140,38 @@ fn checks_inactive_branches_and_expanded_loop_budget() {
 }
 
 #[test]
+fn structural_lowering_preserves_json_budget_and_exact_capabilities() {
+    let p = policy(false);
+    let map = |limit, list, body| Expr::Map { limit, list, body };
+    let empty = || Box::new(Expr::Literal(json!([])));
+    let nested = map(
+        4,
+        empty(),
+        Box::new(map(3, empty(), Box::new(Expr::Local(1)))),
+    );
+    assert_eq!(precheck(&nested, 0, &p), Ok(22));
+    let empty_invalid = map(0, empty(), Box::new(Expr::Input(0)));
+    assert_eq!(precheck(&empty_invalid, 0, &p), Err(Error::Binding));
+    let wrong_sink = Expr::Emit {
+        sink: 16,
+        destination: text("member"),
+        payload: text("catalog"),
+    };
+    assert_eq!(precheck(&wrong_sink, 0, &p), Err(Error::Capability));
+    assert_eq!(
+        precheck(&Expr::Endorse(1, text("catalog")), 0, &p),
+        Err(Error::Capability)
+    );
+    let deep = |n| (0..n).fold(text("leaf"), |child, _| Box::new(Expr::Format(child)));
+    assert_eq!(precheck(&deep(40), 0, &p), Ok(41));
+    assert_eq!(precheck(&deep(41), 0, &p), Err(Error::Budget));
+    let too_large = Expr::Literal(json!("a".repeat(MAX_DATA - 31)));
+    assert_eq!(precheck(&too_large, 0, &p), Err(Error::Budget));
+    let too_many = Expr::Concat((0..4096).map(|_| *text("x")).collect());
+    assert_eq!(precheck(&too_many, 0, &p), Err(Error::Budget));
+}
+
+#[test]
 #[ignore = "host-dependent CPU and wall-clock gate; run in optimized mode on a pinned CPU"]
 #[cfg(target_os = "linux")]
 fn release_gates() {

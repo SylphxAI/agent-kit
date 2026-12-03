@@ -30,6 +30,8 @@ CARGO_INCREMENTAL=0 taskset -c 2 cargo test --release --locked -j 1 -p agent-too
 ~~~
 
 The release check measures the 16-record JSON plan and a 4,096-node JSON AST.
-Craton’s closed word AST does not certify lexical bindings, dynamic JSON
-operations, or bounded maps; the Code Mode precheck still checks those. The
-benchmark is not a model utility, Vault egress, or live transport measurement.
+The JSON adapter checks exact lexical references, capability IDs, and literal
+size. Craton’s structural verifier checks the resulting arena’s node count,
+depth, arity, effect classes, binding ceiling, and fuel. Map bodies carry the
+product of enclosing loop bounds without expanding the arena. The benchmark
+is not a model utility, Vault egress, or live transport measurement.

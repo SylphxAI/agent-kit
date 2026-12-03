@@ -175,7 +175,6 @@ pub enum Expr {
 }
 
 const MAX_STEPS: u32 = 4096;
-const MAX_AST_DEPTH: usize = 40;
 const MAX_DATA_DEPTH: usize = 32;
 const MAX_DATA: usize = 64 * 1024;
 const MAX_LITERAL_DATA: usize = 256 * 1024;
@@ -224,103 +223,8 @@ fn bounded(value: &Value) -> Result<(), Error> {
     data_cost(value, &mut left, 0)
 }
 
-/// Lexical scope, capability references and worst-case VM step bound.
-/// Both branches are counted. The bound is not a native CPU time estimate.
-pub fn precheck(plan: &Expr, input_count: usize, policy: &Policy) -> Result<u32, Error> {
-    struct Budget {
-        steps: u32,
-        literals: usize,
-    }
-    fn walk(
-        expr: &Expr,
-        inputs: usize,
-        policy: &Policy,
-        scope: usize,
-        depth: usize,
-        left: &mut Budget,
-    ) -> Result<(), Error> {
-        fn charge(left: &mut u32, cost: u32) -> Result<(), Error> {
-            *left = left.checked_sub(cost).ok_or(Error::Budget)?;
-            Ok(())
-        }
-        charge(&mut left.steps, 1)?;
-        if depth > MAX_AST_DEPTH {
-            return Err(Error::Budget);
-        }
-        let next = |node: &Expr, scope, left: &mut Budget| {
-            walk(node, inputs, policy, scope, depth + 1, left)
-        };
-        match expr {
-            Expr::Literal(v) => {
-                let before = left.literals;
-                data_cost(v, &mut left.literals, 0)?;
-                if before - left.literals > MAX_DATA {
-                    return Err(Error::Budget);
-                }
-            }
-            Expr::Input(i) if *i >= inputs => return Err(Error::Binding),
-            Expr::Local(i) if *i >= scope => return Err(Error::Binding),
-            Expr::Let(a, b) => {
-                next(a, scope, left)?;
-                next(b, scope + 1, left)?;
-            }
-            Expr::Concat(parts) => {
-                for part in parts {
-                    next(part, scope, left)?;
-                }
-            }
-            Expr::Format(a)
-            | Expr::Parse(a)
-            | Expr::Serialize(a)
-            | Expr::Base64(a)
-            | Expr::Slice(a, _)
-            | Expr::Hide(a)
-            | Expr::Reveal(a, _) => next(a, scope, left)?,
-            Expr::Index(a, b) => {
-                next(a, scope, left)?;
-                next(b, scope, left)?;
-            }
-            Expr::If(c, a, b) => {
-                next(c, scope, left)?;
-                next(a, scope, left)?;
-                next(b, scope, left)?;
-            }
-            Expr::Map { list, limit, body } => {
-                next(list, scope, left)?;
-                let before_body = left.steps;
-                next(body, scope + 1, left)?;
-                let repeated =
-                    (before_body - left.steps).saturating_mul(u32::from(limit.saturating_sub(1)));
-                charge(&mut left.steps, repeated)?;
-            }
-            Expr::Endorse(id, a) => {
-                if !policy.endorsements.contains_key(id) {
-                    return Err(Error::Capability);
-                }
-                next(a, scope, left)?;
-            }
-            Expr::Emit {
-                sink,
-                destination,
-                payload,
-            } => {
-                if !policy.sinks.contains_key(sink) {
-                    return Err(Error::Capability);
-                }
-                next(destination, scope, left)?;
-                next(payload, scope, left)?;
-            }
-            Expr::Input(_) | Expr::Local(_) => {}
-        }
-        Ok(())
-    }
-    let mut budget = Budget {
-        steps: MAX_STEPS,
-        literals: MAX_LITERAL_DATA,
-    };
-    walk(plan, input_count, policy, 0, 0, &mut budget)?;
-    Ok(MAX_STEPS - budget.steps)
-}
+mod structural;
+pub use structural::precheck;
 
 #[derive(Clone)]
 enum Data {
