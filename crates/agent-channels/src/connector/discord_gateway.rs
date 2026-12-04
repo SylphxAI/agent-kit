@@ -9,6 +9,17 @@ use serde_json::Value;
 pub fn normalize_discord_gateway_message(
     frame: &[u8],
 ) -> Result<Option<InboundEvent>, IngressError> {
+    let op = super::Operation::start("discord", "gateway.message_create");
+    let result = op.in_scope(|| normalize(frame)).map(|event| {
+        event.map(|mut event| {
+            event.correlation = op.correlation();
+            event
+        })
+    });
+    op.result(result, IngressError::completion)
+}
+
+fn normalize(frame: &[u8]) -> Result<Option<InboundEvent>, IngressError> {
     if frame.len() > MAX_BODY_BYTES {
         return Err(IngressError::TooLarge);
     }
@@ -70,6 +81,7 @@ pub fn normalize_discord_gateway_message(
     }
     // Threads are themselves Gateway channels. No parent-channel inference.
     Ok(Some(InboundEvent {
+        correlation: None,
         channel: ChannelKind::Discord,
         event_id: message.into(),
         sender_id: sender.into(),

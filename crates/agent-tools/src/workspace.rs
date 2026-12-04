@@ -248,24 +248,18 @@ impl WorkspaceBackend for LocalWorkspace {
             .map_err(|e| format!("cannot list directory {resolved}: {e}"))?;
         let mut raw_entries: Vec<(String, serde_json::Value)> = Vec::new();
         for entry_res in rd {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
+            let entry = entry_res.map_err(|e| format!("cannot read directory entry: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if !include_hidden && name.starts_with('.') {
                 continue;
             }
             let entry_path = entry.path();
-            let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
+            let sym_meta = std::fs::symlink_metadata(&entry_path)
+                .map_err(|e| format!("cannot read directory entry metadata: {e}"))?;
             let ft = sym_meta.file_type();
             let (kind, bytes) = if ft.is_symlink() {
-                let target_len = std::fs::metadata(&entry_path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map_or(0, |m| m.len());
-                ("symlink", target_len)
+                // Don't follow a symlink outside the listing's authorized root.
+                ("symlink", 0)
             } else if ft.is_dir() {
                 ("dir", 0)
             } else {
@@ -695,7 +689,8 @@ fn remote_read_file(cfg: &SandboxConfig, resolved_path: &str) -> Result<Vec<u8>,
     if let Some(ref token) = cfg.token {
         req = req.header("authorization", &format!("Bearer {token}"));
     }
-    if let Ok(mut resp) = req.call() {
+    {
+        let mut resp = req.call().map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             let content_type = resp
@@ -705,7 +700,10 @@ fn remote_read_file(cfg: &SandboxConfig, resolved_path: &str) -> Result<Vec<u8>,
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let mut body = Vec::new();
-            let _ = resp.body_mut().as_reader().read_to_end(&mut body);
+            resp.body_mut()
+                .as_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
             if content_type.contains("application/json")
                 && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
                 && let Some(content_str) = val.get("content").and_then(|v| v.as_str())
@@ -723,7 +721,10 @@ fn remote_read_file(cfg: &SandboxConfig, resolved_path: &str) -> Result<Vec<u8>,
         }
         if status != 404 && status != 405 && status != 501 {
             let mut body = Vec::new();
-            let _ = resp.body_mut().as_reader().read_to_end(&mut body);
+            resp.body_mut()
+                .as_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
             return Err(format!(
                 "cannot read remote file {resolved_path} (HTTP {status}): {}",
                 String::from_utf8_lossy(&body)
@@ -769,14 +770,20 @@ fn remote_write_file(
         if let Some(ref token) = cfg.token {
             req = req.header("authorization", &format!("Bearer {token}"));
         }
-        if let Ok(mut resp) = req.send(content) {
+        {
+            let mut resp = req
+                .send(content)
+                .map_err(|e| format!("request failed: {e}"))?;
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 return Ok(content.to_vec());
             }
             if status != 404 && status != 405 && status != 501 {
                 let mut body = Vec::new();
-                let _ = resp.body_mut().as_reader().read_to_end(&mut body);
+                resp.body_mut()
+                    .as_reader()
+                    .read_to_end(&mut body)
+                    .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
                 return Err(format!(
                     "cannot write remote file {resolved_path} (HTTP {status}): {}",
                     String::from_utf8_lossy(&body)
@@ -832,13 +839,21 @@ fn remote_list_dir(
     if let Some(ref token) = cfg.token {
         req = req.header("authorization", &format!("Bearer {token}"));
     }
-    if let Ok(mut resp) = req.call() {
+    {
+        let mut resp = req.call().map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             let mut body = Vec::new();
-            let _ = resp.body_mut().as_reader().read_to_end(&mut body);
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
-                && let Some(arr) = val.get("entries").and_then(|v| v.as_array())
+            resp.body_mut()
+                .as_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
+            let val: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|e| format!("invalid list response: {e}"))?;
+            let arr = val
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .ok_or("list response missing entries")?;
             {
                 let mut entries: Vec<serde_json::Value> = arr
                     .iter()
@@ -862,6 +877,9 @@ fn remote_list_dir(
                     "truncated": truncated,
                 }));
             }
+        }
+        if !matches!(status, 404 | 405 | 501) {
+            return Err(format!("cannot list remote directory (HTTP {status})"));
         }
     }
 

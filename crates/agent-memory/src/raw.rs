@@ -237,6 +237,12 @@ impl RawSegment {
 
     /// Durably append `payload` and return its authenticated [`RawCoordinate`].
     pub fn append(&self, payload: &[u8]) -> io::Result<RawCoordinate> {
+        let op = agent_telemetry::Operation::start("agent-memory", "segment.append");
+        let result = op.in_scope(|| self.append_record(payload));
+        op.result(result, io_completion)
+    }
+
+    fn append_record(&self, payload: &[u8]) -> io::Result<RawCoordinate> {
         let mut file = self.lock()?;
         let stamp = FileStamp::read(&file.0)?;
         let cached = self
@@ -908,6 +914,22 @@ fn scan_jsonl(
 /// Read exact raw bytes for an authenticated [`RawCoordinate`].
 /// Fails closed if the length or SHA-256 no longer matches.
 pub fn read_raw(coordinate: &RawCoordinate) -> io::Result<Vec<u8>> {
+    let op = agent_telemetry::Operation::start("agent-memory", "segment.read");
+    let result = op.in_scope(|| read_verified(coordinate));
+    op.result(result, io_completion)
+}
+
+fn io_completion(error: &io::Error) -> agent_telemetry::Completion {
+    agent_telemetry::Completion::error(match error.kind() {
+        io::ErrorKind::NotFound => "record_not_found",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::InvalidData => "record_integrity_failed",
+        io::ErrorKind::InvalidInput => "invalid_record_range",
+        _ => "segment_io_failed",
+    })
+}
+
+fn read_verified(coordinate: &RawCoordinate) -> io::Result<Vec<u8>> {
     let mut file = open_readonly(&coordinate.segment)?;
     file.seek(SeekFrom::Start(coordinate.offset))?;
     let mut bytes = Vec::new();
@@ -927,6 +949,16 @@ pub fn read_raw(coordinate: &RawCoordinate) -> io::Result<Vec<u8>> {
 /// in 64 KiB chunks before returning at most [`MAX_RAW_RANGE_BYTES`], preventing
 /// unauthenticated slice reads or unbounded allocations.
 pub fn read_raw_range(
+    coordinate: &RawCoordinate,
+    offset: u64,
+    length: u64,
+) -> io::Result<(RawCoordinate, Vec<u8>)> {
+    let op = agent_telemetry::Operation::start("agent-memory", "segment.read_range");
+    let result = op.in_scope(|| read_verified_range(coordinate, offset, length));
+    op.result(result, io_completion)
+}
+
+fn read_verified_range(
     coordinate: &RawCoordinate,
     offset: u64,
     length: u64,

@@ -5,6 +5,9 @@
 //! coordinates the caller verifies before reading a byte. Caller-owned passage
 //! scoring is a separate, non-indexing operation.
 
+use agent_telemetry::Correlation;
+#[cfg(unix)]
+use agent_telemetry::{Completion, Operation};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -67,6 +70,18 @@ pub enum Request {
         passages: Vec<String>,
     },
     Status,
+}
+
+impl Request {
+    #[cfg(unix)]
+    pub(crate) fn route(&self) -> &'static str {
+        match self {
+            Self::Search { .. } => "search",
+            Self::DenseScores { .. } => "dense_scores",
+            Self::Rerank { .. } => "rerank",
+            Self::Status => "status",
+        }
+    }
 }
 
 /// One dense candidate: an indexed document and the exact raw byte range of
@@ -145,6 +160,8 @@ pub enum Reply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Envelope<T> {
     v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correlation: Option<Correlation>,
     #[serde(flatten)]
     body: T,
 }
@@ -158,9 +175,17 @@ enum Outcome {
 
 /// Encode one request line.
 pub fn encode_request(request: &Request) -> serde_json::Result<String> {
+    encode_line(request, Correlation::current())
+}
+
+fn encode_line<T: Serialize>(
+    body: T,
+    correlation: Option<Correlation>,
+) -> serde_json::Result<String> {
     let mut line = serde_json::to_string(&Envelope {
         v: VERSION,
-        body: request,
+        correlation,
+        body,
     })?;
     line.push('\n');
     Ok(line)
@@ -168,6 +193,12 @@ pub fn encode_request(request: &Request) -> serde_json::Result<String> {
 
 /// Decode one request line; a wrong version is an error.
 pub fn decode_request(line: &str) -> Result<Request, String> {
+    decode_correlated_request(line).map(|(request, _)| request)
+}
+
+/// The memory socket is operator-owned. Only accept this correlation from a
+/// connection already trusted to submit memory requests.
+pub fn decode_correlated_request(line: &str) -> Result<(Request, Option<Correlation>), String> {
     let envelope: Envelope<Request> = serde_json::from_str(line).map_err(|e| e.to_string())?;
     if envelope.v != VERSION {
         return Err(format!(
@@ -175,10 +206,10 @@ pub fn decode_request(line: &str) -> Result<Request, String> {
             envelope.v
         ));
     }
-    Ok(envelope.body)
+    Ok((envelope.body, envelope.correlation))
 }
 
-pub fn encode_reply(result: &Result<Reply, String>) -> String {
+pub fn encode_reply(result: &Result<Reply, String>) -> serde_json::Result<String> {
     let outcome = match result {
         Ok(reply) => Outcome::Ok {
             ok: true,
@@ -189,25 +220,35 @@ pub fn encode_reply(result: &Result<Reply, String>) -> String {
             error: error.clone(),
         },
     };
-    let mut line = serde_json::to_string(&Envelope {
-        v: VERSION,
-        body: outcome,
-    })
-    .unwrap_or_else(|e| format!(r#"{{"v":{VERSION},"ok":false,"error":"{e}"}}"#));
-    line.push('\n');
-    line
+    encode_line(outcome, None)
 }
 
 pub fn decode_reply(line: &str) -> Result<Reply, String> {
-    let envelope: Envelope<Outcome> =
-        serde_json::from_str(line).map_err(|e| format!("bad memory service reply: {e}"))?;
+    decode_reply_wire(line)
+        .map(|(reply, _)| reply)
+        .map_err(|(_, message)| message)
+}
+
+fn decode_reply_wire(line: &str) -> Result<(Reply, Option<Correlation>), (&'static str, String)> {
+    let envelope: Envelope<Outcome> = serde_json::from_str(line).map_err(|e| {
+        (
+            "decode_reply_failed",
+            format!("bad memory service reply: {e}"),
+        )
+    })?;
     if envelope.v != VERSION {
-        return Err(format!("memory service answered v{}", envelope.v));
+        return Err((
+            "wrong_wire_version",
+            format!("memory service answered v{}", envelope.v),
+        ));
     }
     match envelope.body {
-        Outcome::Ok { ok: true, reply } => Ok(*reply),
-        Outcome::Err { error, .. } => Err(error),
-        Outcome::Ok { .. } => Err("memory service reply without a result".into()),
+        Outcome::Ok { ok: true, reply } => Ok((*reply, envelope.correlation)),
+        Outcome::Err { error, .. } => Err(("memory_operation_failed", error)),
+        Outcome::Ok { .. } => Err((
+            "missing_reply",
+            "memory service reply without a result".into(),
+        )),
     }
 }
 
@@ -235,24 +276,51 @@ impl Client {
     }
 
     pub fn call(&self, request: &Request) -> Result<Reply, String> {
+        let op = Operation::start("agent-memory", request.route());
+        let result = op.in_scope(|| self.call_wire(request));
+        op.result(result, |(code, _)| Completion::error(code))
+            .map_err(|(_, message)| message)
+    }
+
+    fn call_wire(&self, request: &Request) -> Result<Reply, (&'static str, String)> {
         let stream = UnixStream::connect(&self.socket)
-            .map_err(|e| format!("memory service unreachable: {e}"))?;
+            .map_err(|e| ("connect_failed", format!("memory service unreachable: {e}")))?;
         stream
             .set_read_timeout(Some(self.deadline))
             .and_then(|()| stream.set_write_timeout(Some(self.deadline)))
-            .map_err(|e| e.to_string())?;
-        let line = encode_request(request).map_err(|e| e.to_string())?;
+            .map_err(|e| ("socket_timeout_setup_failed", e.to_string()))?;
+        let line = encode_request(request).map_err(|e| ("encode_request_failed", e.to_string()))?;
         (&stream)
             .write_all(line.as_bytes())
-            .map_err(|e| format!("memory service write: {e}"))?;
+            .map_err(|e| ("socket_write_failed", format!("memory service write: {e}")))?;
         let mut reply = String::new();
         BufReader::new(&stream).read_line(&mut reply).map_err(|e| {
-            format!(
-                "memory service did not answer within {:?}: {e}",
-                self.deadline
-            )
+            let code = match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "read_timeout",
+                _ => "socket_read_failed",
+            };
+            (code, format!("memory service read: {e}"))
         })?;
-        decode_reply(&reply)
+        let (reply, _) = decode_reply_wire(&reply)?;
+        let matches = match (request, &reply) {
+            (Request::Status, Reply::Status { .. })
+            | (Request::Search { .. }, Reply::Search { .. }) => true,
+            (Request::DenseScores { passages, .. }, Reply::DenseScores { similarities }) => {
+                similarities.len() == passages.len()
+                    && similarities.iter().all(|score| score.is_finite())
+            }
+            (Request::Rerank { passages, .. }, Reply::Rerank { scores }) => {
+                scores.len() == passages.len() && scores.iter().all(|score| score.is_finite())
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err((
+                "unexpected_reply",
+                "memory service answered with another operation or invalid result".into(),
+            ));
+        }
+        Ok(reply)
     }
 
     pub fn search(
@@ -332,10 +400,10 @@ mod tests {
             scores: vec![0.5, -1.0],
         };
         assert_eq!(
-            decode_reply(&encode_reply(&Ok(reply.clone()))).unwrap(),
+            decode_reply(&encode_reply(&Ok(reply.clone())).unwrap()).unwrap(),
             reply
         );
-        let error = decode_reply(&encode_reply(&Err("model missing".into())));
+        let error = decode_reply(&encode_reply(&Err("model missing".into())).unwrap());
         assert_eq!(error, Err("model missing".into()));
         let status = Reply::Search {
             hits: vec![DenseHit {
@@ -349,7 +417,7 @@ mod tests {
             status: Status::default(),
         };
         assert_eq!(
-            decode_reply(&encode_reply(&Ok(status.clone()))).unwrap(),
+            decode_reply(&encode_reply(&Ok(status.clone())).unwrap()).unwrap(),
             status
         );
     }
@@ -383,7 +451,11 @@ mod tests {
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 assert_eq!(decode_request(&line).unwrap(), expected);
                 stream
-                    .write_all(encode_reply(&Ok(Reply::DenseScores { similarities })).as_bytes())
+                    .write_all(
+                        encode_reply(&Ok(Reply::DenseScores { similarities }))
+                            .unwrap()
+                            .as_bytes(),
+                    )
                     .unwrap();
             }
         });

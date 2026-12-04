@@ -1,3 +1,4 @@
+use agent_telemetry::{Completion, Operation};
 use std::{collections::BTreeMap, sync::Mutex};
 
 use async_trait::async_trait;
@@ -44,11 +45,22 @@ pub trait IngressBlockStore: Send + Sync {
         sender: &SenderIdentity,
         now_ms: i64,
     ) -> Result<IngressDecision, StoreError> {
-        if sender.relationship.is_protected() {
-            return Ok(IngressDecision::Allow);
-        }
-        let rules = self.matching_rules(sender).await?;
-        Ok(evaluate_ingress(sender, &rules, now_ms))
+        let op = Operation::start("agent-ingress", "policy.evaluate");
+        let result = op
+            .scope(async {
+                if sender.relationship.is_protected() {
+                    return Ok(IngressDecision::Allow);
+                }
+                let rules = self.matching_rules(sender).await?;
+                Ok(evaluate_ingress(sender, &rules, now_ms))
+            })
+            .await;
+        op.finish(match &result {
+            Ok(IngressDecision::Allow) => Completion::OK,
+            Ok(IngressDecision::Drop { .. }) => Completion::denied("blocked_sender"),
+            Err(_) => Completion::error("block_store_unavailable"),
+        });
+        result
     }
 }
 

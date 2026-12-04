@@ -5,6 +5,7 @@ members = [
     "crates/agent-ingress",
     "crates/agent-memory",
     "crates/agent-sync",
+    "crates/agent-telemetry",
     "crates/agent-tools",
     "tests/e2e",
 ]
@@ -17,6 +18,7 @@ license = "MIT"
 repository = "https://github.com/SylphxAI/agent-kit"
 
 [workspace.dependencies]
+agent-telemetry = { path = "crates/agent-telemetry", version = "0.1.0" }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"

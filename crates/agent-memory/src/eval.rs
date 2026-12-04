@@ -249,7 +249,11 @@ fn index_sample(sample: &Path, work: &Path) -> Result<PathBuf, Error> {
         return Ok(path);
     }
     let building = work.join("host-index.building.db");
-    let _ = fs::remove_file(&building);
+    if let Err(error) = fs::remove_file(&building)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        agent_telemetry::record_failure("agent-memory", "file.cleanup", "remove_file_failed");
+    }
     let mut index = HostIndex::open(&building)?;
     for entry in fs::read_dir(sample.join("agents"))? {
         let agent_dir = entry?.path();

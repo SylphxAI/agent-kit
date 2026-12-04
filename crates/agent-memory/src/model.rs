@@ -205,8 +205,11 @@ fn fetch_verified(
         }
         fs::rename(&temp, dest)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if result.is_err()
+        && let Err(error) = fs::remove_file(&temp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        agent_telemetry::record_failure("agent-memory", "file.cleanup", "remove_file_failed");
     }
     result
 }

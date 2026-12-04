@@ -74,6 +74,62 @@ pub fn encode_multipart<'a>(
     fields: impl IntoIterator<Item = (&'a str, String)>,
     file: FilePart<'_>,
 ) -> Result<(String, Vec<u8>), DeliveryError> {
+    let mut op = super::super::Operation::start("telegram", "multipart.encode");
+    op.details().metric("upload_bytes", file.bytes.len() as f64);
+    let result = encode(boundary, fields, file);
+    op.result(result, DeliveryError::completion)
+}
+
+/// Execute one upload through the host transport. The operation includes
+/// encoding, transport, and acknowledgement; it never includes file contents.
+pub async fn upload_multipart<'a, I>(
+    transport: &dyn crate::connector::ChannelTransport,
+    token: &crate::connector::Secret,
+    method: &str,
+    boundary: &str,
+    fields: I,
+    file: FilePart<'_>,
+) -> Result<(), DeliveryError>
+where
+    I: IntoIterator<Item = (&'a str, String)> + Send,
+{
+    use crate::connector::{ChannelKind, Completion, DeliveryRequest, Operation, outbound};
+    let mut op = Operation::start("telegram", "multipart.upload");
+    op.details().metric("upload_bytes", file.bytes.len() as f64);
+    let mut status = None;
+    let result = op
+        .scope(async {
+            let path = super::bot_api_path(token, method)?;
+            let (content_type, body) = encode(boundary, fields, file)?;
+            let response = transport
+                .post(DeliveryRequest {
+                    correlation: agent_telemetry::Correlation::current(),
+                    channel: ChannelKind::Telegram,
+                    path,
+                    headers: Vec::new(),
+                    query: Vec::new(),
+                    content_type,
+                    body,
+                })
+                .await?;
+            status = Some(response.status);
+            outbound::check_response(ChannelKind::Telegram, &response)
+        })
+        .await;
+    let mut end = result
+        .as_ref()
+        .err()
+        .map_or(Completion::OK, DeliveryError::completion);
+    end.status_code = status;
+    op.finish(end);
+    result
+}
+
+fn encode<'a>(
+    boundary: &str,
+    fields: impl IntoIterator<Item = (&'a str, String)>,
+    file: FilePart<'_>,
+) -> Result<(String, Vec<u8>), DeliveryError> {
     let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     if !(1..=70).contains(&boundary.len())
         || !boundary

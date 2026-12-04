@@ -33,7 +33,11 @@ pub fn updates_payload(response: &str) -> Result<String, &'static str> {
 
 /// Decode an entire batch before advancing any offset.
 pub fn decode_updates(payload: &str) -> Result<Vec<Update>, PollError> {
-    serde_json::from_str(payload).map_err(|e| PollError::BadPayload(e.to_string()))
+    let op = super::super::Operation::start("telegram", "poll.decode_updates");
+    op.result(
+        serde_json::from_str(payload).map_err(|e| PollError::BadPayload(e.to_string())),
+        PollError::completion,
+    )
 }
 
 #[derive(Clone, Debug, Deserialize)]

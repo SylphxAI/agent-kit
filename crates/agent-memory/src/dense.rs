@@ -78,7 +78,8 @@ impl DenseIndex {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -119,7 +120,13 @@ impl DenseIndex {
         match prepared {
             Ok(()) => conn.execute_batch("COMMIT;")?,
             Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK;");
+                if conn.execute_batch("ROLLBACK;").is_err() {
+                    agent_telemetry::record_failure(
+                        "agent-memory",
+                        "dense_index.rollback",
+                        "rollback_failed",
+                    );
+                }
                 return Err(error);
             }
         }

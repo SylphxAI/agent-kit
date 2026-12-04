@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Sender awareness and a storage-agnostic, default-open agent ingress blocklist"
 
 [dependencies]
+agent-telemetry.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

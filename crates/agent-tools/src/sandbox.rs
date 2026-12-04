@@ -36,11 +36,31 @@ pub struct SandboxConfig {
     pub remote_spawn: bool,
 }
 
+fn read_optional_config<T: serde::de::DeserializeOwned>(dir: &Path, file: &str) -> Option<T> {
+    match std::fs::read_to_string(dir.join(file)) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(config) => Some(config),
+            Err(_) => {
+                agent_telemetry::record_failure(
+                    "agent-tools",
+                    "sandbox.config",
+                    "config_decode_failed",
+                );
+                None
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            agent_telemetry::record_failure("agent-tools", "sandbox.config", "config_read_failed");
+            None
+        }
+    }
+}
+
 impl SandboxConfig {
     /// Load [`SandboxConfig`] from `<config_dir>/sandbox.json` if present and valid.
     pub fn from_config_dir(config_dir: &Path) -> Option<Self> {
-        let raw = std::fs::read_to_string(config_dir.join("sandbox.json")).ok()?;
-        let mut cfg: Self = serde_json::from_str(&raw).ok()?;
+        let mut cfg: Self = read_optional_config(config_dir, "sandbox.json")?;
         cfg.endpoint = cfg.endpoint.trim().trim_end_matches('/').to_string();
         cfg.sandbox_id = cfg.sandbox_id.trim().to_string();
         cfg.token = cfg
@@ -127,8 +147,7 @@ pub struct SandboxProviderConfig {
 impl SandboxProviderConfig {
     /// Load [`SandboxProviderConfig`] from `<data_dir>/sandbox-provider.json`.
     pub fn from_data_dir(data_dir: &Path) -> Option<Self> {
-        let raw = std::fs::read_to_string(data_dir.join("sandbox-provider.json")).ok()?;
-        let mut cfg: Self = serde_json::from_str(&raw).ok()?;
+        let mut cfg: Self = read_optional_config(data_dir, "sandbox-provider.json")?;
         cfg.endpoint = cfg.endpoint.trim().trim_end_matches('/').to_string();
         cfg.token = cfg
             .token
@@ -215,7 +234,10 @@ impl SandboxProvider {
             .map_err(|e| format!("sandbox provision request failed ({url}): {e}"))?;
         let status = resp.status().as_u16();
         let mut body = Vec::new();
-        let _ = resp.body_mut().as_reader().read_to_end(&mut body);
+        resp.body_mut()
+            .as_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
         if !(200..300).contains(&status) {
             return Err(format!(
                 "sandbox provision returned HTTP {status}: {}",
@@ -285,14 +307,18 @@ impl SandboxProvider {
         if let Some(ref token) = cfg.token {
             req = req.header("authorization", &format!("Bearer {token}"));
         }
-        if let Ok(mut resp) = req.call() {
+        {
+            let mut resp = req.call().map_err(|e| format!("request failed: {e}"))?;
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 return Ok(());
             }
             if status != 404 && status != 405 {
                 let mut body = Vec::new();
-                let _ = resp.body_mut().as_reader().read_to_end(&mut body);
+                resp.body_mut()
+                    .as_reader()
+                    .read_to_end(&mut body)
+                    .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
                 return Err(format!(
                     "sandbox destroy returned HTTP {status}: {}",
                     String::from_utf8_lossy(&body)
@@ -320,7 +346,10 @@ impl SandboxProvider {
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let mut body = Vec::new();
-            let _ = resp.body_mut().as_reader().read_to_end(&mut body);
+            resp.body_mut()
+                .as_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| format!("HTTP {status} response body failed: {e}"))?;
             return Err(format!(
                 "sandbox {action} returned HTTP {status}: {}",
                 String::from_utf8_lossy(&body)

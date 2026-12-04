@@ -7,6 +7,7 @@ license.workspace = true
 description = "Reusable channel connectors, normalized messages and authenticated callbacks"
 
 [dependencies]
+agent-telemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
@@ -21,6 +22,7 @@ quick-xml = { version = "0.39", features = ["serialize"] }
 sha1 = "0.10"
 thiserror.workspace = true
 subtle = "2"
+url = "2"
 
 [dev-dependencies]
 tokio.workspace = true

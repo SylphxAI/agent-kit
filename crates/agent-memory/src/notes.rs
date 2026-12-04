@@ -188,8 +188,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
+    if result.is_err()
+        && let Err(error) = fs::remove_file(temp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        agent_telemetry::record_failure("agent-memory", "file.cleanup", "remove_file_failed");
     }
     result
 }
@@ -611,8 +614,13 @@ pub fn rebuild_memory_index_with_budget(
     });
     let full = render_memory_index(&topics, agent_name, role, budget);
     let mem_path = mem_dir.join("MEMORY.md");
-    if fs::read(&mem_path).ok().as_deref() != Some(full.as_bytes()) {
-        atomic_write(&mem_path, full.as_bytes())?;
+    match fs::read(&mem_path) {
+        Ok(current) if current == full.as_bytes() => {}
+        Ok(_) => atomic_write(&mem_path, full.as_bytes())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            atomic_write(&mem_path, full.as_bytes())?
+        }
+        Err(error) => return Err(error),
     }
     Ok(full)
 }

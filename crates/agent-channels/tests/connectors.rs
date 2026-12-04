@@ -33,6 +33,7 @@ fn sender(outbound: OutboundAuth) -> Connector {
 }
 fn msg(to: &str, text: &str) -> OutboundMessage {
     OutboundMessage {
+        correlation: None,
         address: Address {
             conversation: to.into(),
             thread: None,
@@ -685,6 +686,7 @@ async fn only_explicit_delivery_emits_one_send_and_never_a_reaction() {
     let req = input(br#"{"update_id":1,"message":{"message_id":7,"chat":{"id":5,"type":"private"},"from":{"id":5},"text":"hello"}}"#,&h);
     let e = c.ingest(req).unwrap().events.remove(0);
     let m = OutboundMessage {
+        correlation: None,
         address: e.address,
         content: Content {
             text: "reply".into(),

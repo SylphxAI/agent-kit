@@ -1,5 +1,6 @@
 //! Transport-independent channel connectors. Only explicit delivery uses I/O.
 
+use agent_telemetry::{Completion, Correlation, FirstPartyOrigins, Operation};
 mod discord_gateway;
 pub use discord_gateway::normalize_discord_gateway_message;
 mod inbound;
@@ -30,6 +31,25 @@ pub enum ChannelKind {
     WechatOfficial,
     Messenger,
     Custom,
+}
+
+impl ChannelKind {
+    fn service(self) -> &'static str {
+        match self {
+            Self::Telegram => "telegram",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Email => "email",
+            Self::Sms => "sms",
+            Self::Webhook => "webhook",
+            Self::Feishu => "feishu",
+            Self::Dingtalk => "dingtalk",
+            Self::Wecom => "wecom",
+            Self::WechatOfficial => "wechat_official",
+            Self::Messenger => "messenger",
+            Self::Custom => "custom",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -120,6 +140,8 @@ pub struct Content {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InboundEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<Correlation>,
     pub channel: ChannelKind,
     pub event_id: String,
     pub sender_id: String,
@@ -134,6 +156,8 @@ pub struct InboundEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutboundMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<Correlation>,
     pub address: Address,
     pub content: Content,
 }
@@ -187,6 +211,16 @@ pub enum IngressError {
     Malformed,
     TooLarge,
     UnsupportedMethod,
+}
+impl IngressError {
+    fn completion(&self) -> Completion {
+        match self {
+            Self::Unauthorized => Completion::denied("unauthorized").http(401),
+            Self::Malformed => Completion::error("malformed").http(400),
+            Self::TooLarge => Completion::error("body_too_large").http(413),
+            Self::UnsupportedMethod => Completion::error("unsupported_method").http(405),
+        }
+    }
 }
 impl fmt::Display for IngressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -336,12 +370,33 @@ pub struct DeliveryContext<'a> {
 /// POST relative to a trusted configured base; an empty path uses that URL
 /// verbatim. Never log this request or forward credentials on a redirect.
 pub struct DeliveryRequest {
+    pub correlation: Option<Correlation>,
     pub channel: ChannelKind,
     pub path: String,
     pub headers: Vec<(&'static str, Secret)>,
     pub query: Vec<(&'static str, Secret)>,
-    pub content_type: &'static str,
+    pub content_type: String,
     pub body: Vec<u8>,
+}
+
+impl DeliveryRequest {
+    /// Call with the final URL, not the base before resolving an adapter path.
+    /// No context is put into provider request headers by default.
+    pub fn inject_correlation(
+        &mut self,
+        destination: &url::Url,
+        first_party: &FirstPartyOrigins,
+    ) -> bool {
+        self.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case(agent_telemetry::TRACEPARENT)
+                && !name.eq_ignore_ascii_case(agent_telemetry::REQUEST_ID)
+        });
+        self.correlation.is_some_and(|corr| {
+            corr.inject(destination, first_party, |key, value| {
+                self.headers.push((key, Secret::new(value)))
+            })
+        })
+    }
 }
 
 pub struct DeliveryResponse {
@@ -371,6 +426,16 @@ impl fmt::Display for DeliveryError {
 }
 impl std::error::Error for DeliveryError {}
 impl DeliveryError {
+    fn completion(&self) -> Completion {
+        Completion::error(match self {
+            Self::InvalidMessage => "invalid_message",
+            Self::UnsupportedContent => "unsupported_content",
+            Self::InvalidConfiguration => "invalid_configuration",
+            Self::Permanent => "provider_refused",
+            Self::Retryable { .. } => "retryable_refusal",
+            Self::UnknownOutcome => "unknown_outcome",
+        })
+    }
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Retryable { .. })
     }
@@ -401,8 +466,28 @@ pub trait ChannelConnector: Send + Sync {
         message: &OutboundMessage,
         context: DeliveryContext<'_>,
     ) -> Result<(), DeliveryError> {
-        let request = self.prepare(message, context)?;
-        self.check_response(&transport.post(request).await?)
+        let op = Operation::with_parent(
+            self.kind().service(),
+            "deliver",
+            Correlation::current().or(message.correlation),
+        );
+        let mut status = None;
+        let result = op
+            .scope(async {
+                let mut request = self.prepare(message, context)?;
+                request.correlation = Correlation::current();
+                let response = transport.post(request).await?;
+                status = Some(response.status);
+                self.check_response(&response)
+            })
+            .await;
+        let mut end = result
+            .as_ref()
+            .err()
+            .map_or(Completion::OK, DeliveryError::completion);
+        end.status_code = status;
+        op.finish(end);
+        result
     }
 }
 
@@ -438,16 +523,26 @@ impl Connector {
     }
 }
 
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
-
-impl ChannelConnector for Connector {
-    fn kind(&self) -> ChannelKind {
-        self.kind
+impl Connector {
+    /// A caller may extract a parent from headers only after independently
+    /// authenticating the first-party hop. Vendor headers are not trusted by ingest.
+    pub fn ingest_with_parent(
+        &self,
+        request: WebhookRequest<'_>,
+        parent: Option<Correlation>,
+    ) -> Result<WebhookOutcome, IngressError> {
+        let op = Operation::with_parent(self.kind.service(), "webhook", parent);
+        let result = op
+            .in_scope(|| self.ingest_request(request))
+            .map(|mut outcome| {
+                for event in &mut outcome.events {
+                    event.correlation = op.correlation();
+                }
+                outcome
+            });
+        op.result(result, IngressError::completion)
     }
-    fn capabilities(&self) -> ChannelCapabilities {
-        outbound::capabilities(self.kind)
-    }
-    fn ingest(&self, request: WebhookRequest<'_>) -> Result<WebhookOutcome, IngressError> {
+    fn ingest_request(&self, request: WebhookRequest<'_>) -> Result<WebhookOutcome, IngressError> {
         if request.body.len() > self.max_body
             || request.headers.len() > 128
             || request.query.len() > 64
@@ -463,6 +558,20 @@ impl ChannelConnector for Connector {
             self.inbound.as_ref().ok_or(IngressError::Unauthorized)?,
             request,
         )
+    }
+}
+
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+impl ChannelConnector for Connector {
+    fn kind(&self) -> ChannelKind {
+        self.kind
+    }
+    fn capabilities(&self) -> ChannelCapabilities {
+        outbound::capabilities(self.kind)
+    }
+    fn ingest(&self, request: WebhookRequest<'_>) -> Result<WebhookOutcome, IngressError> {
+        self.ingest_with_parent(request, Correlation::current())
     }
     fn prepare(
         &self,

@@ -4,6 +4,7 @@
 //! and any custom orchestrator namespace (such as `coordination`) using
 //! [`NamespaceHandler`] — zero orchestrator hardcoding lives in this crate.
 
+use agent_telemetry::{Completion, Correlation, Operation};
 use async_trait::async_trait;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -428,6 +429,40 @@ impl ToolDispatcher {
 
     /// Dispatch a single tool call, failing closed on any unknown namespace or method.
     pub async fn dispatch_one(&self, req: ToolCallRequest) -> ToolCallResponse {
+        self.observe_call(req, true).await
+    }
+
+    async fn observe_call(&self, req: ToolCallRequest, admitted: bool) -> ToolCallResponse {
+        let op = Operation::with_parent(
+            "agent-tools",
+            "tool.dispatch",
+            Correlation::current().or(req.correlation),
+        );
+        let response = op.scope(self.dispatch(req, admitted)).await;
+        op.finish(match response.error.as_ref().map(|error| error.code) {
+            None => Completion::OK,
+            Some(crate::code_mode::protocol::ERR_METHOD_NOT_FOUND) => {
+                Completion::denied("method_not_found")
+            }
+            Some(crate::code_mode::protocol::ERR_INVALID_PARAMS) => {
+                Completion::denied("invalid_params")
+            }
+            Some(crate::code_mode::protocol::ERR_BUDGET_EXCEEDED) => {
+                Completion::denied("tool_budget_exceeded")
+            }
+            Some(crate::code_mode::protocol::ERR_TIMEOUT) => Completion::error("tool_timeout"),
+            Some(_) => Completion::error("tool_execution"),
+        });
+        response
+    }
+
+    async fn dispatch(&self, req: ToolCallRequest, admitted: bool) -> ToolCallResponse {
+        if !admitted {
+            return ToolCallResponse::err(
+                req.id,
+                RpcError::budget_exceeded("tool call budget exceeded"),
+            );
+        }
         let Some(handler) = self.registry.get(&req.namespace) else {
             let mounted: Vec<String> = self
                 .registry
@@ -463,18 +498,9 @@ impl ToolDispatcher {
             let this = self.clone();
             let counter_clone = counter.cloned();
             async move {
-                if let Some(c) = counter_clone {
-                    let count = c.fetch_add(1, Ordering::SeqCst) + 1;
-                    if count > max_calls {
-                        return ToolCallResponse::err(
-                            req.id,
-                            RpcError::budget_exceeded(format!(
-                                "exceeded maximum of {max_calls} tool calls"
-                            )),
-                        );
-                    }
-                }
-                this.dispatch_one(req).await
+                let admitted =
+                    counter_clone.is_none_or(|c| c.fetch_add(1, Ordering::SeqCst) < max_calls);
+                this.observe_call(req, admitted).await
             }
         });
         join_all(futures).await

@@ -659,14 +659,37 @@ impl Shared {
 
 #[cfg(unix)]
 fn serve_connection(shared: &Shared, stream: UnixStream) {
+    use agent_telemetry::{Completion, Operation, record_failure};
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
+        record_failure("agent-memory", "socket.receive", "socket_read_failed");
         return;
     }
-    let reply = protocol::decode_request(line.trim())
-        .and_then(|request| shared.handle(request).map_err(|e| e.to_string()));
-    let _ = (&stream).write_all(protocol::encode_reply(&reply).as_bytes());
+    let parsed = protocol::decode_correlated_request(line.trim());
+    let (route, parent) = parsed
+        .as_ref()
+        .map_or(("socket.receive", None), |(request, parent)| {
+            (request.route(), *parent)
+        });
+    let op = Operation::with_parent("agent-memory-service", route, parent);
+    let (reply, end) = match parsed {
+        Ok((request, _)) => {
+            let result = op.in_scope(|| shared.handle(request).map_err(|e| e.to_string()));
+            let end = if result.is_ok() {
+                Completion::OK
+            } else {
+                Completion::error("memory_operation_failed")
+            };
+            (result, end)
+        }
+        Err(error) => (Err(error), Completion::denied("decode_request_failed")),
+    };
+    op.finish(match protocol::encode_reply(&reply) {
+        Ok(reply) if (&stream).write_all(reply.as_bytes()).is_ok() => end,
+        Ok(_) => Completion::error("socket_write_failed"),
+        Err(_) => Completion::error("encode_reply_failed"),
+    });
 }
 
 #[cfg(unix)]
@@ -766,9 +789,22 @@ pub fn run(listener: UnixListener, config: Config) -> Result<(), Error> {
         }
     }
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let Ok(stream) = stream else {
+            agent_telemetry::record_failure(
+                "agent-memory-service",
+                "socket.accept",
+                "socket_accept_failed",
+            );
+            continue;
+        };
         let shared = Arc::clone(&shared);
-        std::thread::spawn(move || serve_connection(&shared, stream));
+        if agent_telemetry::spawn_thread(move || serve_connection(&shared, stream)).is_err() {
+            agent_telemetry::record_failure(
+                "agent-memory-service",
+                "socket.accept",
+                "worker_spawn_failed",
+            );
+        }
     }
     shared.stop.store(true, Ordering::Relaxed);
     Ok(())
