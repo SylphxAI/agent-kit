@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use craton_verify::{PolicySink, TaintWord};
 use serde_json::Value;
 
 pub type NodeId = u32;
@@ -43,58 +42,48 @@ pub struct Label {
     pub integ: Integrity,
 }
 
-// Craton has 32 secrecy compartments per word. Two lanes retain all 64
-// host reader bits, without aliasing or truncating the upper compartments.
-// This adapter interprets JSON; Craton owns the label lattice and sink check.
+// Compact host labels retain all 64 reader compartments and one integrity bit.
 #[derive(Clone, Copy)]
 struct Tag {
-    low: TaintWord,
-    high: TaintWord,
+    readers: u64,
+    untrusted: bool,
 }
 
 impl From<Label> for Tag {
     fn from(label: Label) -> Self {
-        let readers = label.conf.0;
-        let integrity = if label.integ == Integrity::Trusted {
-            u32::MAX
-        } else {
-            0
-        };
         Self {
-            low: TaintWord::new(readers as u32, integrity),
-            high: TaintWord::new((readers >> 32) as u32, u32::MAX),
+            readers: label.conf.0,
+            untrusted: label.integ != Integrity::Trusted,
         }
     }
 }
 
 impl Tag {
     const PUBLIC: Self = Self {
-        low: TaintWord::PUBLIC_TRUSTED,
-        high: TaintWord::PUBLIC_TRUSTED,
+        readers: 0,
+        untrusted: false,
     };
 
     #[inline]
     fn join(self, other: Self) -> Self {
         Self {
-            low: self.low.combine(other.low),
-            high: self.high.combine(other.high),
+            readers: self.readers | other.readers,
+            untrusted: self.untrusted | other.untrusted,
         }
     }
 
     #[inline]
     fn visible_to(self, audience: OwnerReaderSet) -> bool {
-        PolicySink::new(audience.0 as u32, 0).allows(self.low)
-            && PolicySink::new((audience.0 >> 32) as u32, 0).allows(self.high)
+        self.readers & !audience.0 == 0
     }
 
-    #[inline]
     fn trusted(self) -> bool {
-        PolicySink::new(u32::MAX, u32::MAX).allows(self.low)
+        !self.untrusted
     }
 
     fn endorsed(self) -> Self {
         Self {
-            low: TaintWord::new(self.low.secrecy(), u32::MAX),
+            untrusted: false,
             ..self
         }
     }
@@ -224,7 +213,10 @@ fn bounded(value: &Value) -> Result<(), Error> {
 }
 
 mod structural;
-pub use structural::precheck;
+pub use structural::{
+    DefaultPrechecker, StructuralLimits, StructuralNode, StructuralPrechecker, precheck,
+    precheck_with,
+};
 
 #[derive(Clone)]
 enum Data {
@@ -597,7 +589,17 @@ fn simulate<const TRACK: bool, const TRACE: bool>(
     policy: &Policy,
     plan_label: Label,
 ) -> Result<Run, Error> {
-    let fuel = precheck(plan, inputs.len(), policy)?;
+    simulate_with::<TRACK, TRACE>(plan, inputs, policy, plan_label, &DefaultPrechecker)
+}
+
+fn simulate_with<const TRACK: bool, const TRACE: bool>(
+    plan: &Expr,
+    inputs: &[Input],
+    policy: &Policy,
+    plan_label: Label,
+    checker: &dyn StructuralPrechecker,
+) -> Result<Run, Error> {
+    let fuel = precheck_with(plan, inputs.len(), policy, checker)?;
     let mut left = MAX_DATA;
     for input in inputs {
         data_cost(&input.value, &mut left, 0)?;
@@ -634,6 +636,18 @@ pub fn evaluate_labeled(
     plan_label: Label,
 ) -> Result<Run, Error> {
     simulate::<true, false>(plan, inputs, policy, plan_label)
+}
+
+/// Use a trusted host's structural checker. Input labeling, lexical validation,
+/// exact capabilities and dynamic IFC remain enforced by the library.
+pub fn evaluate_labeled_with_prechecker(
+    plan: &Expr,
+    inputs: &[Input],
+    policy: &Policy,
+    plan_label: Label,
+    checker: &dyn StructuralPrechecker,
+) -> Result<Run, Error> {
+    simulate_with::<true, false>(plan, inputs, policy, plan_label, checker)
 }
 
 /// The same enforcement error semantics plus a process-local causal trace for trusted audit code.

@@ -106,7 +106,29 @@ impl CodeModeRunner {
         policy: &taint::Policy,
         routes: &taint::Routes,
     ) -> Result<CodeExecResult, taint::Error> {
-        let validated = taint::evaluate_labeled(plan, inputs, policy, plan_label)?;
+        self.execute_typed_plan_with_prechecker(
+            plan,
+            inputs,
+            plan_label,
+            policy,
+            routes,
+            &taint::DefaultPrechecker,
+        )
+        .await
+    }
+
+    /// Run the same typed boundary with a trusted host's structural checker.
+    pub async fn execute_typed_plan_with_prechecker(
+        &self,
+        plan: &taint::Expr,
+        inputs: &[taint::Input],
+        plan_label: taint::Label,
+        policy: &taint::Policy,
+        routes: &taint::Routes,
+        checker: &(dyn taint::StructuralPrechecker + Sync),
+    ) -> Result<CodeExecResult, taint::Error> {
+        let validated =
+            taint::evaluate_labeled_with_prechecker(plan, inputs, policy, plan_label, checker)?;
         let cap = self.limits.resolve_tool_calls(None);
         if validated.intents.len() > cap {
             return Err(taint::Error::Budget);

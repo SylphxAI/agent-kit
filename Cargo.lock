@@ -98,7 +98,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "craton-verify",
  "futures",
  "globset",
  "libc",
@@ -427,19 +426,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "craton-core"
-version = "0.1.0"
-source = "git+https://github.com/SylphxAI/craton?rev=c52f5f8e8d67dcd20c2c70b29851cbd2979fdfcd#c52f5f8e8d67dcd20c2c70b29851cbd2979fdfcd"
-
-[[package]]
-name = "craton-verify"
-version = "0.1.0"
-source = "git+https://github.com/SylphxAI/craton?rev=c52f5f8e8d67dcd20c2c70b29851cbd2979fdfcd#c52f5f8e8d67dcd20c2c70b29851cbd2979fdfcd"
-dependencies = [
- "craton-core",
 ]
 
 [[package]]

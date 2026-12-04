@@ -89,6 +89,28 @@ async fn only_complete_authorized_plans_reach_mounted_handlers() {
         );
         assert!(records.lock().unwrap().is_empty());
     }
+    struct Deny;
+    impl StructuralPrechecker for Deny {
+        fn check(&self, _: &[StructuralNode<'_>], _: StructuralLimits) -> Result<u64, Error> {
+            Err(Error::Budget)
+        }
+    }
+    assert_eq!(
+        runner
+            .execute_typed_plan_with_prechecker(
+                &emit("member", Expr::Input(0)),
+                &inputs,
+                Label::default(),
+                &policy,
+                &routes,
+                &Deny,
+            )
+            .await
+            .err(),
+        Some(Error::Budget)
+    );
+    assert!(records.lock().unwrap().is_empty());
+
     let run = runner
         .execute_typed_plan(
             &emit("member", Expr::Input(0)),

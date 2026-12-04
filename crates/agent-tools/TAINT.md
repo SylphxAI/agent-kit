@@ -16,8 +16,8 @@ model output into a trusted literal. The interpreter does not protect timing,
 completion, shared-resource, or other side channels. Effect admission is
 all-or-nothing, not a transaction over already dispatched tool calls.
 
-The enforcement path composes Craton’s taint words and sink policies. Two lanes
-retain all 64 reader compartments. Trusted callers
+The enforcement path uses an inline mask for all 64 reader compartments and
+an integrity bit. Trusted callers
 can request a separate process-local causal trace. Trace collection is not
 included in the enforcement CPU gate. This is not a Vault token verifier, scrubber,
 or transport policy, and does not replace host authorization.
@@ -31,7 +31,11 @@ CARGO_INCREMENTAL=0 taskset -c 2 cargo test --release --locked -j 1 -p agent-too
 
 The release check measures the 16-record JSON plan and a 4,096-node JSON AST.
 The JSON adapter checks exact lexical references, capability IDs, and literal
-size. Craton’s structural verifier checks the resulting arena’s node count,
+size. The structural verifier checks the resulting arena’s node count,
 depth, arity, effect classes, binding ceiling, and fuel. Map bodies carry the
 product of enclosing loop bounds without expanding the arena. The benchmark
 is not a model utility, Vault egress, or live transport measurement.
+
+The standalone checker has no additional dependencies. A trusted host can
+implement `StructuralPrechecker` and call `execute_typed_plan_with_prechecker`;
+JSON validation and dynamic sink enforcement remain in the library.
