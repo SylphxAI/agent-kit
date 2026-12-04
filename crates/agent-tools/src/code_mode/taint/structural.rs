@@ -1,5 +1,4 @@
 use super::{Error, Expr, MAX_DATA, MAX_LITERAL_DATA, MAX_STEPS, Policy, data_cost};
-use craton_verify::{StructuralLimits, StructuralNode, StructuralPrechecker};
 use serde_json::Value;
 use std::cell::RefCell;
 
@@ -20,33 +19,107 @@ static INDICES: [usize; MAX_STEPS as usize] = {
     arr
 };
 
-#[derive(Default)]
-struct Scratch {
-    nodes: Vec<StructuralNode<'static>>,
-    verifier: StructuralPrechecker,
+/// Resources and effect classes of a single node in a lowered, rooted tree.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StructuralNode<'a> {
+    pub children: &'a [usize],
+    /// Weighted VM steps charged to this node, including enclosing map bounds.
+    pub fuel: u64,
+    pub arity: usize,
+    pub bindings: usize,
+    pub effects: u64,
+}
+
+/// Inclusive structural limits for the lowered plan.
+#[derive(Clone, Copy, Debug)]
+pub struct StructuralLimits {
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub max_arity: usize,
+    pub max_bindings: usize,
+    pub max_fuel: u64,
+    pub allowed_effects: u64,
+}
+
+/// Implemented by the trusted host, not by a plan. The arena emitted by Code
+/// Mode is a tree with root at index zero and child indices after their parent.
+/// Validate all limits and return the total weighted fuel, or reject the plan.
+/// Do not retain node references or reenter the evaluator from this callback.
+pub trait StructuralPrechecker {
+    fn check(&self, nodes: &[StructuralNode<'_>], limits: StructuralLimits) -> Result<u64, Error>;
+}
+
+/// Standalone checker for the tree produced by Code Mode's lowering pass.
+pub struct DefaultPrechecker;
+
+impl StructuralPrechecker for DefaultPrechecker {
+    fn check(&self, nodes: &[StructuralNode<'_>], limits: StructuralLimits) -> Result<u64, Error> {
+        if nodes.is_empty() || nodes.len() > limits.max_nodes || limits.max_depth == 0 {
+            return Err(Error::Budget);
+        }
+        // Forward edges make the scan topological. A second parent, a backward
+        // edge, or an unreachable node cannot be part of a lowered tree.
+        let mut paths = vec![(0usize, 0usize); nodes.len()];
+        paths[0] = (1, 0);
+        let mut fuel = 0u64;
+        for (index, node) in nodes.iter().enumerate() {
+            let (depth, inherited) = paths[index];
+            if depth == 0
+                || depth > limits.max_depth
+                || node.arity.max(node.children.len()) > limits.max_arity
+            {
+                return Err(Error::Budget);
+            }
+            if node.effects & !limits.allowed_effects != 0 {
+                return Err(Error::Capability);
+            }
+            let bindings = inherited
+                .checked_add(node.bindings)
+                .filter(|&n| n <= limits.max_bindings)
+                .ok_or(Error::Budget)?;
+            fuel = fuel
+                .checked_add(node.fuel)
+                .filter(|&n| n <= limits.max_fuel)
+                .ok_or(Error::Budget)?;
+            for &child in node.children {
+                let slot = paths.get_mut(child).ok_or(Error::Budget)?;
+                if child <= index || slot.0 != 0 {
+                    return Err(Error::Budget);
+                }
+                *slot = (depth.checked_add(1).ok_or(Error::Budget)?, bindings);
+            }
+        }
+        Ok(fuel)
+    }
 }
 
 thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::default();
+    static NODES: RefCell<Vec<StructuralNode<'static>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Check JSON-specific lexical scope and capability IDs, then certify depth,
-/// arity, effect classes, binding ceiling and expanded plan fuel in Craton.
-/// Both branches and even an empty map's body are checked. Fuel is a VM step
-/// bound, not a native CPU time estimate.
+/// Check JSON syntax and structural budgets with the standalone checker.
 pub fn precheck(plan: &Expr, input_count: usize, policy: &Policy) -> Result<u32, Error> {
-    SCRATCH.with_borrow_mut(|scratch| scratch.check(plan, input_count, policy))
+    precheck_with(plan, input_count, policy, &DefaultPrechecker)
 }
 
-impl Scratch {
-    fn check(&mut self, plan: &Expr, input_count: usize, policy: &Policy) -> Result<u32, Error> {
-        self.nodes.clear();
-        self.nodes.push(StructuralNode {
+/// Validate lexical references, exact capabilities and literal limits, then
+/// check structural resources with the host's trusted checker. Both arms and
+/// even a zero-trip map body are checked. Fuel is not a CPU time estimate.
+pub fn precheck_with(
+    plan: &Expr,
+    input_count: usize,
+    policy: &Policy,
+    checker: &dyn StructuralPrechecker,
+) -> Result<u32, Error> {
+    NODES.with(|scratch| {
+        let mut nodes = scratch.try_borrow_mut().map_err(|_| Error::Budget)?;
+        nodes.clear();
+        nodes.push(StructuralNode {
             fuel: 1,
             ..StructuralNode::default()
         });
         let mut lower = Lower {
-            nodes: &mut self.nodes,
+            nodes: &mut nodes,
             input_count,
             policy,
             literals: MAX_LITERAL_DATA,
@@ -64,12 +137,12 @@ impl Scratch {
                 ENDORSE
             }) | (if policy.sinks.is_empty() { 0 } else { EMIT }),
         };
-        let summary = self
-            .verifier
-            .check(&self.nodes, 0, limits)
-            .map_err(|_| Error::Budget)?;
-        Ok(summary.fuel as u32)
-    }
+        let fuel = checker.check(&nodes, limits)?;
+        if !(1..=limits.max_fuel).contains(&fuel) {
+            return Err(Error::Budget);
+        }
+        u32::try_from(fuel).map_err(|_| Error::Budget)
+    })
 }
 
 struct Lower<'a> {
@@ -109,8 +182,7 @@ impl Lower<'_> {
         depth: usize,
         fuel: u64,
     ) -> Result<(), Error> {
-        // Bound lowering itself before allocating or recursing. Craton
-        // separately checks the completed arena.
+        // Bound lowering itself before allocating or recursing.
         if depth > MAX_DEPTH || fuel > u64::from(MAX_STEPS) {
             return Err(Error::Budget);
         }
