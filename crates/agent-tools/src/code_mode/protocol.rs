@@ -93,6 +93,9 @@ impl RpcError {
 /// Single namespaced tool call request (`<namespace>.<method>`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallRequest {
+    /// From a trusted host envelope, never from tool parameters or public RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<agent_telemetry::Correlation>,
     pub id: RpcId,
     pub namespace: String,
     pub method: String,
@@ -108,6 +111,7 @@ impl ToolCallRequest {
         params: Value,
     ) -> Self {
         Self {
+            correlation: agent_telemetry::Correlation::current(),
             id: id.into(),
             namespace: namespace.into(),
             method: method.into(),

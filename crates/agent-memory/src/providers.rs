@@ -214,7 +214,18 @@ fn default_base_url(provider: &str) -> Option<&'static str> {
 
 fn first_file(dir: &Path, names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
-        let text = std::fs::read_to_string(dir.join(name)).ok()?;
+        let text = match std::fs::read_to_string(dir.join(name)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                agent_telemetry::record_failure(
+                    "agent-memory",
+                    "provider_profile.read",
+                    "credential_read_failed",
+                );
+                return None;
+            }
+        };
         let key = text.trim();
         (!key.is_empty()).then(|| key.to_owned())
     })

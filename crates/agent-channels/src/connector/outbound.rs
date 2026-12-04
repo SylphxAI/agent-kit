@@ -241,11 +241,12 @@ pub(super) fn prepare(
     let c = &msg.content;
     let (to, thread, reply) = route(&msg.address);
     let mut request = DeliveryRequest {
+        correlation: super::Correlation::current().or(msg.correlation),
         channel: kind,
         path: String::new(),
         headers: Vec::new(),
         query: Vec::new(),
-        content_type: "application/json",
+        content_type: "application/json".into(),
         body: Vec::new(),
     };
     let body = match auth {
@@ -306,7 +307,7 @@ pub(super) fn prepare(
             request
                 .headers
                 .push(("authorization", basic(account_sid, auth_token)?));
-            request.content_type = "application/x-www-form-urlencoded";
+            request.content_type = "application/x-www-form-urlencoded".into();
             let mut form = form_urlencoded::Serializer::new(String::new());
             form.append_pair("To", to)
                 .append_pair("From", from)

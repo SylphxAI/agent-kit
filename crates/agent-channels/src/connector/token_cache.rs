@@ -2,7 +2,7 @@ use super::{ChannelKind, Secret};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -23,13 +23,28 @@ impl TokenKey {
     }
 }
 
+type Entries = HashMap<TokenKey, (Secret, Instant)>;
+
 /// Bounded, process-local cache; does not perform token exchanges or hold a
 /// lock across I/O. The host owns refresh coalescing and credential storage.
 #[derive(Default)]
-pub struct AccessTokenCache(Mutex<HashMap<TokenKey, (Secret, Instant)>>);
+pub struct AccessTokenCache(Mutex<Entries>);
 impl AccessTokenCache {
+    fn entries(&self) -> Option<MutexGuard<'_, Entries>> {
+        match self.0.lock() {
+            Ok(entries) => Some(entries),
+            Err(_) => {
+                agent_telemetry::record_failure(
+                    "agent-channels",
+                    "token_cache.lock",
+                    "cache_unavailable",
+                );
+                None
+            }
+        }
+    }
     pub fn get(&self, key: &TokenKey) -> Option<Secret> {
-        let mut entries = self.0.lock().ok()?;
+        let mut entries = self.entries()?;
         if entries.get(key)?.1 <= Instant::now() {
             entries.remove(key);
             return None;
@@ -39,7 +54,7 @@ impl AccessTokenCache {
     pub fn put(&self, key: TokenKey, token: Secret, expires_in: Duration) {
         let now = Instant::now();
         let usable = expires_in.saturating_sub(Duration::from_secs(30));
-        if let Ok(mut entries) = self.0.lock() {
+        if let Some(mut entries) = self.entries() {
             entries.remove(&key);
             if token.nonempty().is_none() || usable.is_zero() {
                 return;
@@ -62,7 +77,7 @@ impl AccessTokenCache {
     /// Evict only the rejected value; an older in-flight request cannot
     /// evict a token inserted by a newer refresh.
     pub fn invalidate(&self, key: &TokenKey, rejected: &Secret) {
-        if let Ok(mut entries) = self.0.lock()
+        if let Some(mut entries) = self.entries()
             && entries
                 .get(key)
                 .is_some_and(|(token, _)| super::signing::equal(token.expose(), rejected.expose()))

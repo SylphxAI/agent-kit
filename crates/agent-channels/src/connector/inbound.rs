@@ -118,6 +118,7 @@ fn event(
     conversation: impl Into<String>,
 ) -> InboundEvent {
     InboundEvent {
+        correlation: None,
         channel: kind,
         event_id: event_id.into(),
         sender_id: sender.into(),

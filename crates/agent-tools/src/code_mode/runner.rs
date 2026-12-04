@@ -4,6 +4,7 @@
 //! - [`CodeModeRunner::serve_http_rpc`]: loopback/sandbox HTTP JSON-RPC 2.0 single & batch bridge
 //! - [`CodeModeRunner::execute_in_sandbox`]: executes JS/TS strictly inside a remote [`WorkspaceBackend`]
 
+use agent_telemetry::{Completion, Operation, record_failure};
 use axum::{
     Json, Router,
     extract::State,
@@ -30,7 +31,7 @@ use crate::{
         contract::{CodeLimits, code_timeout_message, diagnose, truncate_json_output},
         protocol::{
             CodeExecRequest, CodeExecResult, JsonRpcPayload, JsonRpcResponse,
-            JsonRpcResponsePayload, RpcError, ToolCallRequest, ToolCallResponse,
+            JsonRpcResponsePayload, ToolCallRequest, ToolCallResponse,
         },
         registry::ToolDispatcher,
         sdk::SANDBOX_WORKER_JS,
@@ -351,98 +352,96 @@ impl CodeModeRunner {
         }
 
         let shared_stdin = Arc::new(Mutex::new(child_stdin));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(child_stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                    && tx.send(val).is_err()
-                {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = agent_telemetry::spawn_thread(move || {
+            for line in BufReader::new(child_stdout).lines() {
+                let frame = line.map_err(|_| "isolate_stdout_failed").and_then(|line| {
+                    serde_json::from_str::<Value>(&line).map_err(|_| "isolate_frame_invalid")
+                });
+                let failed = frame.is_err();
+                if tx.send(frame).is_err() || failed {
                     break;
                 }
             }
         });
-        let stderr_handle = std::thread::spawn(move || {
+        if reader.is_err() {
+            return error_result(started, "cannot spawn isolate frame reader", 0);
+        }
+        let stderr_handle = agent_telemetry::spawn_thread(move || {
             use std::io::Read as _;
             let mut buf = Vec::new();
-            let _ = child_stderr.take(16 * 1024).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+            child_stderr.take(16 * 1024).read_to_end(&mut buf)?;
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf).into_owned())
         });
+        let Ok(stderr_handle) = stderr_handle else {
+            return error_result(started, "cannot spawn isolate diagnostic reader", 0);
+        };
 
         let call_counter = Arc::new(AtomicUsize::new(0));
         let mut in_flight = JoinSet::new();
         let dispatcher = self.dispatcher.clone();
+        let operation = Operation::start("agent-tools", "isolate.execute");
 
         let drive = async {
-            while let Some(msg) = rx.recv().await {
-                let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
-                match kind {
-                    "batch" => {
-                        let calls: Vec<ToolCallRequest> = msg
-                            .get("calls")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default();
-                        let d = dispatcher.clone();
-                        let counter = Arc::clone(&call_counter);
-                        let stdin_ref = Arc::clone(&shared_stdin);
-                        in_flight.spawn(async move {
-                            let replies = d
-                                .dispatch_batch(calls, max_tool_calls, Some(&counter))
-                                .await;
-                            let frame = json!({
-                                "type": "batch_reply",
-                                "replies": replies,
-                            });
-                            if let Ok(mut guard) = stdin_ref.lock() {
-                                let _ = writeln!(guard, "{frame}");
-                                let _ = guard.flush();
-                            }
-                        });
-                    }
-                    "call" => {
-                        if let Ok(call) = serde_json::from_value::<ToolCallRequest>(msg) {
-                            let d = dispatcher.clone();
-                            let counter = Arc::clone(&call_counter);
-                            let stdin_ref = Arc::clone(&shared_stdin);
-                            in_flight.spawn(async move {
-                                let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                                let reply = if count > max_tool_calls {
-                                    ToolCallResponse::err(
-                                        call.id,
-                                        RpcError::budget_exceeded(format!(
-                                            "exceeded maximum of {max_tool_calls} tool calls"
-                                        )),
-                                    )
-                                } else {
-                                    d.dispatch_one(call).await
-                                };
-                                let frame = json!({
-                                    "type": "reply",
-                                    "id": reply.id,
-                                    "ok": reply.ok,
-                                    "result": reply.result,
-                                    "error": reply.error,
-                                });
-                                if let Ok(mut guard) = stdin_ref.lock() {
-                                    let _ = writeln!(guard, "{frame}");
-                                    let _ = guard.flush();
-                                }
-                            });
+            loop {
+                let msg = tokio::select! {
+                    msg = rx.recv() => msg.ok_or("isolate_closed")?.inspect_err(|code| record_failure("agent-tools", "isolate.read", code))?,
+                    result = in_flight.join_next(), if !in_flight.is_empty() => {
+                        if !matches!(result, Some(Ok(Ok(())))) {
+                            record_failure("agent-tools", "isolate.reply", "isolate_reply_failed");
+                            return Err("failed delivering tool reply to the code isolate".to_owned());
                         }
+                        continue;
                     }
-                    "done" => return Ok(msg),
-                    _ => {}
+                };
+                let (mut calls, single) = match msg.get("type").and_then(Value::as_str) {
+                    Some("batch") => (
+                        serde_json::from_value::<Vec<ToolCallRequest>>(
+                            msg.get("calls").cloned().unwrap_or(Value::Null),
+                        )
+                        .map_err(|_| "invalid isolate batch")?,
+                        false,
+                    ),
+                    Some("call") => (
+                        vec![
+                            serde_json::from_value::<ToolCallRequest>(msg)
+                                .map_err(|_| "invalid isolate call")?,
+                        ],
+                        true,
+                    ),
+                    Some("done") => return Ok(msg),
+                    _ => return Err("invalid isolate frame kind".into()),
+                };
+                // The sandbox serializes intent, not trusted host context.
+                for call in &mut calls {
+                    call.correlation = operation.correlation();
                 }
+                let d = dispatcher.clone();
+                let counter = Arc::clone(&call_counter);
+                let stdin_ref = Arc::clone(&shared_stdin);
+                in_flight.spawn(operation.scope(async move {
+                    let mut replies = d.dispatch_batch(calls, max_tool_calls, Some(&counter)).await;
+                    let frame = if single {
+                        let reply = replies.pop().ok_or_else(|| std::io::Error::other("missing tool reply"))?;
+                        json!({"type":"reply", "id":reply.id, "ok":reply.ok, "result":reply.result, "error":reply.error})
+                    } else { json!({"type":"batch_reply", "replies":replies}) };
+                    let mut guard = stdin_ref.lock().map_err(|_| std::io::Error::other("isolate pipe unavailable"))?;
+                    writeln!(guard, "{frame}")?;
+                    guard.flush()
+                }));
             }
-            Err("code isolate exited before returning a result".to_owned())
         };
 
-        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), drive).await;
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(timeout_ms), operation.scope(drive)).await;
+        operation.finish(match &outcome {
+            Ok(Ok(reply)) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                Completion::OK
+            }
+            Ok(Ok(_)) => Completion::error("code_execution_failed"),
+            Ok(Err(_)) => Completion::error("isolate_protocol_failed"),
+            Err(_) => Completion::error("isolate_timeout"),
+        });
         in_flight.abort_all();
         // Drop stdin before stopping child so well-behaved runtimes see EOF cleanly.
         drop(shared_stdin);
@@ -486,7 +485,13 @@ impl CodeModeRunner {
                 (result, log_error)
             }
             Ok(Err(err)) => {
-                let stderr = stderr_handle.join().unwrap_or_default();
+                let stderr = match stderr_handle.join() {
+                    Ok(Ok(stderr)) => stderr,
+                    _ => {
+                        record_failure("agent-tools", "isolate.stderr", "diagnostic_read_failed");
+                        String::new()
+                    }
+                };
                 let full_err = if stderr.trim().is_empty() {
                     err
                 } else {
@@ -647,12 +652,24 @@ impl CodeModeRunner {
             .local_addr()
             .map_err(|e| format!("failed reading bound socket addr: {e}"))?;
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server = Operation::start("agent-tools", "rpc.serve");
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
+            let result = server
+                .scope(async move {
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            match shutdown_rx.await {
+                                Ok(()) | Err(_) => {}
+                            }
+                        })
+                        .await
                 })
                 .await;
+            server.finish(if result.is_ok() {
+                Completion::OK
+            } else {
+                Completion::error("rpc_server_failed")
+            });
         });
         Ok(RpcHttpServer {
             addr: local_addr,
@@ -684,8 +701,11 @@ impl RpcHttpServer {
     }
 
     pub fn shutdown(&mut self) {
+        // A closed receiver means the server is already stopped.
         if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
+            match tx.send(()) {
+                Ok(()) | Err(()) => {}
+            }
         }
     }
 }
@@ -905,8 +925,14 @@ impl ChildGroupGuard {
                 }
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Err(error) = child.kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            record_failure("agent-tools", "isolate.stop", "child_kill_failed");
+        }
+        if child.wait().is_err() {
+            record_failure("agent-tools", "isolate.stop", "child_wait_failed");
+        }
     }
 }
 

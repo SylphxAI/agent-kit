@@ -220,7 +220,11 @@ fn replace_link(path: &Path, source: &Path) -> io::Result<()> {
     let temp = parent.join(format!(".skills-{}", uuid::Uuid::now_v7()));
     std::os::unix::fs::symlink(source, &temp)?;
     if let Err(e) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(temp);
+        if let Err(e) = fs::remove_file(temp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            agent_telemetry::record_failure("agent-tools", "skill.cleanup", "remove_file_failed");
+        }
         return Err(e);
     }
     Ok(())

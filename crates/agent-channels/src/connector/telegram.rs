@@ -16,8 +16,9 @@ mod user;
 pub use bot_api::{
     API, BotCall, BotIdentity, PollError, bot_identity, delete_message, edit_message_text,
     file_path_of, get_file, get_managed_bot_token, get_me, managed_bot_token_of,
-    replace_managed_bot_token, send_checklist, send_location, send_media_ref, send_message,
-    send_plain_message, send_poll, sent_message_id, set_message_reaction,
+    refresh_managed_bot_token, replace_managed_bot_token, send_checklist, send_location,
+    send_media_ref, send_message, send_plain_message, send_poll, sent_message_id,
+    set_message_reaction,
 };
 pub use chat::{
     pin_chat_message, set_chat_description, set_chat_title, stop_poll, unpin_chat_message,
@@ -27,7 +28,7 @@ pub use formatting::{
     preserve_rich_markdown_line_breaks, rich_markdown,
 };
 pub use message::{MediaAttachment, MessageQuote, TgChat, TgManagedBotCreated, TgMessage};
-pub use multipart::{FilePart, encode_multipart, media_upload_fields};
+pub use multipart::{FilePart, encode_multipart, media_upload_fields, upload_multipart};
 pub use native_api::scoped_call;
 pub use update::{
     ALLOWED_UPDATES, ChatMember, ChatMemberUpdate, TgManagedBotUpdated, TgMessageReactionUpdated,

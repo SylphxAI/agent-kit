@@ -438,7 +438,13 @@ impl MemoryStore for SqliteStore {
         let deleted = state.host.delete(owners, document_id)?;
         if deleted {
             for dense in state.dense_spaces.values() {
-                let _ = dense.forget(&[document_id.to_owned()]);
+                if dense.forget(&[document_id.to_owned()]).is_err() {
+                    agent_telemetry::record_failure(
+                        "agent-memory",
+                        "dense_index.delete",
+                        "delete_vector_failed",
+                    );
+                }
             }
         }
         Ok(deleted)

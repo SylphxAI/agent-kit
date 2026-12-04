@@ -20,6 +20,7 @@ postgres = ["dep:sqlx", "dep:tokio"]
 service = ["sqlite", "dep:ort", "dep:tokenizers", "dep:flate2", "dep:tar", "dep:ureq"]
 
 [dependencies]
+agent-telemetry.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

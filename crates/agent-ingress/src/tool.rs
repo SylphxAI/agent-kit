@@ -1,3 +1,4 @@
+use agent_telemetry::{Completion, Operation};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -78,6 +79,30 @@ impl IngressGuardToolRequest {
     /// Execute authorized tool intent using a scoped store. Missing or mismatched
     /// context rejects a block. Context is not needed to remove or list rules.
     pub async fn execute(
+        self,
+        store: &dyn IngressBlockStore,
+        block_context: Option<BlockWriteContext<'_>>,
+    ) -> Result<IngressGuardToolResponse, ToolError> {
+        let route = match self {
+            Self::BlockSender { .. } => "policy.block",
+            Self::UnblockSender { .. } => "policy.unblock",
+            Self::ListBlocks => "policy.list",
+        };
+        let op = Operation::start("agent-ingress", route);
+        let result = op.scope(self.execute_intent(store, block_context)).await;
+        op.result(result, |err| match err {
+            ToolError::Policy(error) => Completion::denied(match error {
+                PolicyError::ProtectedRelationship(_) => "protected_relationship",
+                PolicyError::EmptyChannel => "empty_channel",
+                PolicyError::EmptyTargetId => "empty_target_id",
+                PolicyError::UnresolvedBlockTarget => "unresolved_block_target",
+                PolicyError::InvalidExpiry => "invalid_expiry",
+            }),
+            ToolError::Store(_) => Completion::error("block_store_unavailable"),
+        })
+    }
+
+    async fn execute_intent(
         self,
         store: &dyn IngressBlockStore,
         block_context: Option<BlockWriteContext<'_>>,

@@ -8,6 +8,7 @@ MIT-licensed Rust libraries for building agent hosts. Parse inbound messages, de
 | [`agent-ingress`](crates/agent-ingress/src/lib.rs) | Format host-resolved sender awareness and apply an exact sender or chat blocklist before queueing or wake. |
 | [`agent-memory`](crates/agent-memory/src/lib.rs) | Append raw history and retrieve it with lexical and dense search, returning SHA-256-verifiable citations. |
 | [`agent-sync`](crates/agent-sync/README.md) | Pull permission-scoped row and rollup deltas; reset stale views by generation. |
+| [`agent-telemetry`](crates/agent-telemetry/README.md) | Correlate bounded, payload-free wide events across channels, ingress, memory, and tools. |
 | [`agent-tools`](crates/agent-tools/src/lib.rs) | Use workspace and web adapters, discover Skills, and dispatch sandbox-side Code Mode tool calls. |
 
 ## Get started

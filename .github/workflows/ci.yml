@@ -106,6 +106,8 @@ jobs:
         run: |
           cargo test --workspace --all-features --locked
           cargo test -p agent-memory --all-features --locked --test immutable_append postgres_immutable_append -- --ignored --exact
+      - name: Verify the wide-event publication budget
+        run: cargo bench -p agent-telemetry --bench hot_path --locked
       - name: Run doctests (default features)
         run: cargo test --doc --workspace --locked
       - name: Check default features and individual memory backends

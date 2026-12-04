@@ -64,9 +64,18 @@ impl HostIndex {
                 if error.to_string().contains("malformed")
                     || error.to_string().contains("not a database") =>
             {
-                let _ = fs::remove_file(path);
-                let _ = fs::remove_file(path.with_extension("db-wal"));
-                let _ = fs::remove_file(path.with_extension("db-shm"));
+                agent_telemetry::record_failure("agent-memory", "host_index.open", "corrupt_index");
+                for file in [
+                    path.to_path_buf(),
+                    path.with_extension("db-wal"),
+                    path.with_extension("db-shm"),
+                ] {
+                    if let Err(error) = fs::remove_file(file)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(error.into());
+                    }
+                }
                 Self::open_strict(path)
             }
             other => other,
@@ -152,7 +161,13 @@ impl HostIndex {
                 Ok(Self { conn })
             }
             Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK;");
+                if conn.execute_batch("ROLLBACK;").is_err() {
+                    agent_telemetry::record_failure(
+                        "agent-memory",
+                        "host_index.rollback",
+                        "rollback_failed",
+                    );
+                }
                 Err(error)
             }
         }

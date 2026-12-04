@@ -311,12 +311,71 @@ pub fn replace_managed_bot_token(bot_user_id: i64) -> BotCall {
 /// Extract the subordinate bot token string from a `getManagedBotToken` or
 /// `replaceManagedBotToken` response.
 pub fn managed_bot_token_of(response: &str) -> Result<String, PollError> {
+    let op = super::super::Operation::start("telegram", "managed_bot.refresh_response");
+    op.result(parse_managed_token(response), PollError::completion)
+}
+
+fn parse_managed_token(response: &str) -> Result<String, PollError> {
     ok_result(response)?
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .ok_or_else(|| PollError::BadPayload("no token string in result".to_string()))
+}
+
+/// One managed-token rotation attempt. An uncertain transport outcome is
+/// returned unchanged; the caller must reconcile before retrying rotation.
+pub async fn refresh_managed_bot_token(
+    transport: &dyn crate::connector::ChannelTransport,
+    manager_token: &crate::connector::Secret,
+    bot_user_id: i64,
+) -> Result<crate::connector::Secret, crate::connector::DeliveryError> {
+    use crate::connector::{
+        ChannelKind, Completion, DeliveryError, DeliveryRequest, Operation, Secret, outbound,
+    };
+    let op = Operation::start("telegram", "managed_bot.refresh");
+    let mut status = None;
+    let result = op
+        .scope(async {
+            let call = replace_managed_bot_token(bot_user_id);
+            let path = super::bot_api_path(manager_token, &call.method)?;
+            let body = serde_json::to_vec(&call.body).map_err(|_| DeliveryError::InvalidMessage)?;
+            let response = transport
+                .post(DeliveryRequest {
+                    correlation: agent_telemetry::Correlation::current(),
+                    channel: ChannelKind::Telegram,
+                    path,
+                    headers: Vec::new(),
+                    query: Vec::new(),
+                    content_type: "application/json".into(),
+                    body,
+                })
+                .await?;
+            status = Some(response.status);
+            // Unlike message delivery, successful token rotation has a string result.
+            if !(200..300).contains(&response.status) {
+                outbound::check_response(ChannelKind::Telegram, &response)?;
+                return Err(DeliveryError::UnknownOutcome);
+            }
+            let payload =
+                std::str::from_utf8(&response.body).map_err(|_| DeliveryError::UnknownOutcome)?;
+            match parse_managed_token(payload) {
+                Ok(token) => Ok(Secret::new(token)),
+                Err(_) => {
+                    outbound::check_response(ChannelKind::Telegram, &response)?;
+                    Err(DeliveryError::UnknownOutcome)
+                }
+            }
+        })
+        .await;
+    let mut end = result
+        .as_ref()
+        .err()
+        .map_or(Completion::OK, DeliveryError::completion);
+    end.status_code = status;
+    op.finish(end);
+    result
 }
 
 /// The bot's id, user name, and `can_manage_bots` capability from a `getMe` response.
@@ -381,4 +440,13 @@ pub enum PollError {
     /// Telegram answered `ok: false` and said why.
     #[error("telegram refused: {0}")]
     Refused(String),
+}
+
+impl PollError {
+    pub(super) fn completion(&self) -> super::super::Completion {
+        match self {
+            Self::BadPayload(_) => super::super::Completion::error("bad_provider_payload"),
+            Self::Refused(_) => super::super::Completion::error("provider_refused"),
+        }
+    }
 }
